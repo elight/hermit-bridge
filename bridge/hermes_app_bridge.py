@@ -3724,7 +3724,7 @@ def backfill_projects(post=None) -> dict:
     projects. Runs in batches; a batch the model can't answer is left to try again next time."""
     if not integration_on("subjects"):
         return {"assigned": 0, "checked": 0}
-    model = front_default(front_models())
+    model = projects_model()
     if not model:
         raise VoiceError(f"There's no model on your {host_word()} to sort cards with")
     saved, store = load_card_projects(), load_projects()
@@ -3796,7 +3796,7 @@ def consolidate_projects(post=None) -> dict:
         if name and len(titles[name]) < 4:
             titles[name].append(str(card.get("title") or "")[:100])
     merged = 0
-    model = front_default(front_models())
+    model = projects_model()
     if model and len(titles) > 1:
         messages = [{"role": "system", "content": CONSOLIDATE_INSTRUCTIONS},
                     {"role": "user", "content": json.dumps({name: shown for name, shown in titles.items()})}]
@@ -3830,6 +3830,18 @@ def consolidate_projects(post=None) -> dict:
         write_json(CARD_PROJECTS, current)
     print(f"projects: tidied names, {merged} cards moved, {dropped} lone cards let go", flush=True)
     return {"merged": merged, "dropped": dropped}
+
+
+def projects_model() -> str | None:
+    """The model for Projects' background work: sorting cards, tidying names, writing where a project stands.
+    None of it is waited on, so it uses the strongest everyday model Hermes has (Sonnet, then Opus, then any
+    Hermes model), not the small fast one calls use. Only with none of those does it fall back to that."""
+    ids = [model["id"] for model in front_models()]
+    for wanted in ("claude-sonnet", "claude-opus"):
+        found = [i for i in ids if i.startswith(HERMES_MODEL) and wanted in i]
+        if found:
+            return sorted(found)[-1]
+    return next((i for i in ids if i.startswith(HERMES_MODEL)), None) or front_default(front_models())
 
 
 def start_backfill(pressed: bool = False) -> bool:
@@ -3890,7 +3902,10 @@ def subject_view(name: str) -> dict:
             items.append({"kind": "tiding", "id": card.get("id"), "title": str(card.get("title") or "")[:200],
                           "body": str(card.get("body") or "")[:400], "at": float(card.get("at") or 0)})
     items.sort(key=lambda item: item["at"], reverse=True)
+    writing = start_summary(slug, cards)
     return {"subject": project.get("name") or name, "slug": slug, "state": project.get("state", "active"),
+            "summary": (project.get("summary") or {}).get("text"), "summarizing": writing,
+            "suggested_type": project.get("suggested_type") if not project.get("type") else None,
             "items": items[:SUBJECT_ITEMS], "sources": sources[:SOURCE_LIMIT],
             "type": project.get("type"), "key_apps": key_apps(slug, store),
             "own_key": isinstance(project.get("key"), list),
@@ -3919,7 +3934,7 @@ def load_projects() -> dict:
 # lives in the CRM and mail, product work in Linear. The owner names project types and picks their key apps,
 # and can choose differently for one project.
 SOURCE_KINDS = ("notion", "gmail", "linear", "drive", "calendar", "event", "reminder", "github", "slack",
-                "figma", "zoom", "web")
+                "figma", "zoom", "meet", "web")
 
 
 def key_apps(slug: str, store: dict) -> list[str]:
@@ -3974,14 +3989,25 @@ def projects_view() -> dict:
     for profile, session_id, row_id, card, stamp in subject_cards(time.time() - SUBJECT_DAYS * 86400):
         slug = project_slug(subject_slug(card.get("subject")), store)
         entry = found.setdefault(slug, {"name": " ".join(str(card.get("subject")).split())[:60], "cards": 0,
-                                        "waiting": 0, "bots": set(), "at": 0.0})
+                                        "waiting": 0, "bots": set(), "at": 0.0, "apps": [], "latest": None,
+                                        "next": None})
         entry["cards"] += 1
         entry["bots"].add(profile)
         entry["at"] = max(entry["at"], stamp)
+        title = str(card.get("title") or "")[:120]
+        # Newest first, so the first seen is the latest.
+        if entry["latest"] is None and title:
+            entry["latest"] = {"title": title, "at": stamp, "by": profile}
+        for source in card_sources(card, profile, stamp):
+            app = "calendar" if source["kind"] == "event" else source["kind"]
+            if app not in entry["apps"]:
+                entry["apps"].append(app)
         if (profile, session_id) not in waiting:
             waiting[(profile, session_id)] = waiting_cards(profile, session_id, state)
         if row_id in waiting[(profile, session_id)]:
             entry["waiting"] += 1
+            if entry["next"] is None and title:
+                entry["next"] = {"title": title, "at": stamp, "by": profile}
     result = []
     for slug in set(found) | set(store["projects"]):
         if slug in store["forgotten"]:
@@ -3990,12 +4016,16 @@ def projects_view() -> dict:
         if kept.get("merged"):
             continue
         tasks = [task for task in kanban_tasks(project_names(slug, store)) if task["status"] != "done"]
+        apps = [s.get("kind") for s in kept.get("sources") or [] if isinstance(s, dict)] + seen.get("apps", [])
+        apps = list(dict.fromkeys("calendar" if a == "event" else a for a in apps if a))[:5]
         result.append({"slug": slug, "name": kept.get("name") or seen.get("name") or slug, "type": kept.get("type"),
                        "state": kept.get("state", "active"), "order": kept.get("order"),
                        "cards": seen.get("cards", 0), "waiting": seen.get("waiting", 0),
                        "bots": sorted(seen.get("bots", set()) | set(kept.get("bots") or [])),
                        "tasks": len(tasks), "at": max(seen.get("at", 0.0), float(kept.get("changed") or 0)),
-                       "kept": bool(kept)})
+                       "kept": bool(kept), "apps": apps, "next": seen.get("next"), "latest": seen.get("latest"),
+                       "summary": (kept.get("summary") or {}).get("text"),
+                       "suggested_type": kept.get("suggested_type") if not kept.get("type") else None})
     result.sort(key=lambda p: (PROJECT_STATES.index(p["state"]), p["order"] if p["order"] is not None else 1e9,
                                -p["at"]))
     return {"projects": result, "types": [{"name": n, "key": t["key"]} for n, t in sorted(store["types"].items())],
@@ -4025,6 +4055,7 @@ def change_project(fields: dict) -> dict:
                 store["types"][chosen] = {"key": []}
             if chosen:
                 project["type"] = chosen
+                project.pop("suggested_type", None)
             else:
                 project.pop("type", None)
         if "key" in fields:
@@ -4088,7 +4119,8 @@ def source_kind(url: str) -> str:
     for kind, hosts in (("notion", ("notion.so", "notion.site")), ("gmail", ("mail.google.com",)),
                         ("linear", ("linear.app",)), ("drive", ("docs.google.com", "drive.google.com", "sheets.google.com")),
                         ("calendar", ("calendar.google.com",)), ("github", ("github.com",)),
-                        ("slack", ("slack.com",)), ("figma", ("figma.com",)), ("zoom", ("zoom.us",))):
+                        ("slack", ("slack.com",)), ("figma", ("figma.com",)), ("zoom", ("zoom.us",)),
+                        ("meet", ("meet.google.com",))):
         if any(host == h or host.endswith("." + h) for h in hosts):
             return kind
     return "web"
@@ -4184,6 +4216,97 @@ def project_sources(slug: str, store: dict, cards: list[tuple[str, dict, float]]
         source["key"] = bool(source.get("primary")) or app in keys or source.get("kind") in keys
     every.sort(key=lambda s: not s["key"])
     return every
+
+
+# "Where it stands": a few sentences on a project, written from its cards by the model calls use, with a
+# guess at its type. Written in the background when a page is opened and its cards have changed since.
+SUMMARY_CARDS = 30
+summary_lock = threading.Lock()
+summarizing: set[str] = set()
+SUMMARY_INSTRUCTIONS = """You write where a project stands for its owner, from the cards their assistants sent about it.
+
+Write two or three short plain sentences: where it is now, and what happens next or waits on the owner.
+Start with the substance, never with "The <name> project is". Don't name its type. Use names and dates from
+the cards, and compare dates with today: say plainly when something is already over. No headings, no lists,
+no filler, nothing the cards don't say.
+
+Each card says how long ago it was sent. Anything planned for a date before today has happened or been
+missed: write about it in the past tense. When nothing is next, end there; never invent a next step.
+
+Also pick what kind of project it is: one of the owner's existing types when one fits, else one of Deal
+(selling to a customer), Partnership, Fundraising (raising money from investors or grants), Hire, Trip,
+Event, Launch, Incident, Operations (running things: costs, tooling, routines, compliance) or Personal.
+
+Answer with JSON only: {"summary": "...", "type": "..."}"""
+
+
+def start_summary(slug: str, cards: list[tuple[str, dict, float]], post=None) -> bool:
+    """Writes the project's summary in the background when its cards changed since the last one."""
+    if not cards or not integration_on("subjects"):
+        return False
+    store = load_projects()
+    project = store["projects"].get(slug) or {}
+    newest = max(stamp for _p, _c, stamp in cards)
+    done = project.get("summary") or {}
+    if done.get("newest") and float(done["newest"]) >= newest and done.get("cards") == len(cards):
+        return False
+    with summary_lock:
+        if slug in summarizing:
+            return True
+        summarizing.add(slug)
+
+    def run():
+        try:
+            write_summary(slug, cards, post=post)
+        except Exception as error:
+            print(f"projects: no summary for {slug}: {type(error).__name__}", flush=True)
+        finally:
+            with summary_lock:
+                summarizing.discard(slug)
+
+    threading.Thread(target=run, daemon=True).start()
+    return True
+
+
+def write_summary(slug: str, cards: list[tuple[str, dict, float]], post=None) -> None:
+    model = projects_model()
+    if not model:
+        return
+    store = load_projects()
+    shown = []
+    for profile, card, stamp in sorted(cards, key=lambda c: c[2])[-SUMMARY_CARDS:]:
+        fields = "; ".join(f"{f.get('label')}: {f.get('value')}" for f in card.get("fields") or []
+                           if isinstance(f, dict))[:300]
+        days = int((time.time() - stamp) // 86400)
+        ago = "today" if days == 0 else "yesterday" if days == 1 else f"{days} days ago"
+        shown.append({"when": f"{ago}, {datetime.datetime.fromtimestamp(stamp).strftime('%a %b %-d')}", "bot": profile,
+                      "title": str(card.get("title") or "")[:160], "status": card.get("status"),
+                      "body": str(card.get("body") or "")[:400], "fields": fields})
+    # Its name as the owner or a bot wrote it, not the lowercase key it's filed under.
+    name = (store["projects"].get(slug) or {}).get("name") or next(
+        (" ".join(str(card.get("subject")).split())[:60] for _p, card, _t in cards if card.get("subject")), slug)
+    messages = [{"role": "system", "content": SUMMARY_INSTRUCTIONS},
+                {"role": "user", "content": json.dumps({"project": name,
+                                                        "today": datetime.date.today().strftime("%A %B %-d, %Y"),
+                                                        "latest card": shown[-1]["when"] if shown else None,
+                                                        "existing_types": sorted(store["types"]), "cards": shown})}]
+    response = front_request(model, messages, None, max_tokens=600, post=post, temperature=0.2,
+                             seconds=BACKFILL_SECONDS)
+    text = str((((response.get("choices") or [{}])[0] or {}).get("message") or {}).get("content") or "")
+    text = re.sub(r"<think>.*?(</think>|$)", "", text, flags=re.S)
+    answer = json.loads(text[text.index("{"):text.rindex("}") + 1])
+    summary = " ".join(str(answer.get("summary") or "").split())[:600]
+    if not summary:
+        return
+    with projects_lock:
+        store = load_projects()
+        project = store["projects"].setdefault(slug, {"name": name, "state": "active", "created": time.time()})
+        project["summary"] = {"text": summary, "at": time.time(), "cards": len(cards),
+                              "newest": max(stamp for _p, _c, stamp in cards)}
+        guess = " ".join(str(answer.get("type") or "").split())[:40]
+        if guess and not project.get("type"):
+            project["suggested_type"] = guess
+        write_json(PROJECTS, store)
 
 
 def mirror_projects(changes: list[tuple[str, str, bool]], bots: list[str]) -> None:
