@@ -1672,11 +1672,21 @@ def handle_project(args, **_kwargs):
     try:
         if args.get("action") == "list":
             saved = _read_state("projects.json")
-            names = sorted(value.get("name") for value in (saved.get("projects") or {}).values()
-                           if isinstance(value, dict) and value.get("name") and not value.get("merged")
-                           and value.get("state") != "archived")
-            return json.dumps({"projects": names, "note": "Projects bots named on cards but the user hasn't shaped "
-                                                          "yet aren't listed; a card's subject still joins them."})
+            types = saved.get("types") if isinstance(saved.get("types"), dict) else {}
+            listed = []
+            for value in (saved.get("projects") or {}).values():
+                if not isinstance(value, dict) or not value.get("name") or value.get("merged") \
+                        or value.get("state") == "archived":
+                    continue
+                kind = value.get("type")
+                key = value.get("key") if isinstance(value.get("key"), list) else (types.get(kind) or {}).get("key") or []
+                listed.append({"name": value["name"], "type": kind, "key apps": key,
+                               "focus": value.get("state") == "focus"})
+            return json.dumps({"projects": sorted(listed, key=lambda p: p["name"]),
+                               "note": "Reuse these names in cards' subject. For each project, the sources in its key "
+                                       "apps are the ones the user relies on: attach them with primary and fields, "
+                                       "and keep them current. Projects bots named but the user hasn't shaped aren't "
+                                       "listed; a card's subject still joins them."})
         if args.get("action") != "source":
             raise ValueError("`action` is list or source.")
         project = " ".join(str(args.get("project") or "").split())[:60]

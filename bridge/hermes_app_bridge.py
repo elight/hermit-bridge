@@ -3883,7 +3883,7 @@ def subject_view(name: str) -> dict:
                           (profile, session_id), waiting_cards(profile, session_id, state))})
     sources = project_sources(slug, store, cards)
     # The board is a fallback: shown only for a project with no source of truth elsewhere.
-    for task in ([] if any(s.get("primary") for s in sources) else kanban_tasks(names)):
+    for task in ([] if any(s.get("key") for s in sources) else kanban_tasks(names)):
         items.append({"kind": "task", "id": task["id"], "title": task["title"], "status": task["status"],
                       "profile": task["assignee"], "at": task["at"]})
     for card in tidings_state()["cards"]:
@@ -3892,7 +3892,10 @@ def subject_view(name: str) -> dict:
                           "body": str(card.get("body") or "")[:400], "at": float(card.get("at") or 0)})
     items.sort(key=lambda item: item["at"], reverse=True)
     return {"subject": project.get("name") or name, "slug": slug, "state": project.get("state", "active"),
-            "items": items[:SUBJECT_ITEMS], "sources": sources[:SOURCE_LIMIT]}
+            "items": items[:SUBJECT_ITEMS], "sources": sources[:SOURCE_LIMIT],
+            "type": project.get("type"), "key_apps": key_apps(slug, store),
+            "own_key": isinstance(project.get("key"), list),
+            "types": [{"name": n, "key": t["key"]} for n, t in sorted(store["types"].items())]}
 
 
 # Projects: the subjects the owner shapes. Hermit keeps one list across every bot, with Focus, Quiet and
@@ -3907,7 +3910,26 @@ def load_projects() -> dict:
     saved = read_state(PROJECTS)
     projects = {slug: value for slug, value in (saved.get("projects") or {}).items()
                 if isinstance(value, dict) and subject_slug(slug) == slug}
-    return {"projects": projects, "forgotten": [s for s in saved.get("forgotten") or [] if isinstance(s, str)]}
+    types = {str(name)[:40]: {"key": [k for k in value.get("key") or [] if k in SOURCE_KINDS]}
+             for name, value in (saved.get("types") or {}).items() if isinstance(value, dict) and str(name).strip()}
+    return {"projects": projects, "forgotten": [s for s in saved.get("forgotten") or [] if isinstance(s, str)],
+            "types": types}
+
+
+# The apps a project's sources can come from. Which of them hold what matters depends on the work: a deal
+# lives in the CRM and mail, product work in Linear. The owner names project types and picks their key apps,
+# and can choose differently for one project.
+SOURCE_KINDS = ("notion", "gmail", "linear", "drive", "calendar", "event", "reminder", "github", "slack",
+                "figma", "zoom", "web")
+
+
+def key_apps(slug: str, store: dict) -> list[str]:
+    """The apps whose sources matter most for this project: its own choice, else its type's."""
+    project = store["projects"].get(slug) or {}
+    if isinstance(project.get("key"), list):
+        return [k for k in project["key"] if k in SOURCE_KINDS]
+    kind = store["types"].get(project.get("type") or "")
+    return list(kind["key"]) if kind else []
 
 
 def project_slug(slug: str, store: dict) -> str:
@@ -3967,7 +3989,7 @@ def projects_view() -> dict:
         if kept.get("merged"):
             continue
         tasks = [task for task in kanban_tasks(project_names(slug, store)) if task["status"] != "done"]
-        result.append({"slug": slug, "name": kept.get("name") or seen.get("name") or slug,
+        result.append({"slug": slug, "name": kept.get("name") or seen.get("name") or slug, "type": kept.get("type"),
                        "state": kept.get("state", "active"), "order": kept.get("order"),
                        "cards": seen.get("cards", 0), "waiting": seen.get("waiting", 0),
                        "bots": sorted(seen.get("bots", set()) | set(kept.get("bots") or [])),
@@ -3975,7 +3997,8 @@ def projects_view() -> dict:
                        "kept": bool(kept)})
     result.sort(key=lambda p: (PROJECT_STATES.index(p["state"]), p["order"] if p["order"] is not None else 1e9,
                                -p["at"]))
-    return {"projects": result, "sorting": bool(backfill_status.get("running")),
+    return {"projects": result, "types": [{"name": n, "key": t["key"]} for n, t in sorted(store["types"].items())],
+            "sorting": bool(backfill_status.get("running")),
             "sorted": load_card_projects().get("ran")}
 
 
@@ -3995,6 +4018,22 @@ def change_project(fields: dict) -> dict:
         store["forgotten"] = [s for s in store["forgotten"] if s != slug]
         if fields.get("state") in PROJECT_STATES:
             project["state"] = fields["state"]
+        if "type" in fields:
+            chosen = str(fields.get("type") or "").strip()[:40]
+            if chosen and chosen not in store["types"]:
+                store["types"][chosen] = {"key": []}
+            if chosen:
+                project["type"] = chosen
+            else:
+                project.pop("type", None)
+        if "key" in fields:
+            # A list is this project's own choice; null goes back to its type's.
+            if isinstance(fields["key"], list):
+                project["key"] = [k for k in fields["key"] if k in SOURCE_KINDS]
+            else:
+                project.pop("key", None)
+        if isinstance(fields.get("type_key"), list) and project.get("type"):
+            store["types"][project["type"]] = {"key": [k for k in fields["type_key"] if k in SOURCE_KINDS]}
         if isinstance(fields.get("source"), dict):
             apply_source(store, {**fields["source"], "project": project["name"]}, "owner")
             project = store["projects"][slug]
@@ -4136,8 +4175,14 @@ def project_sources(slug: str, store: dict, cards: list[tuple[str, dict, float]]
                 continue
             seen.add(key)
             gathered.append(source)
-    attached.sort(key=lambda s: not s.get("primary"))
-    return attached + gathered
+    keys = set(key_apps(slug, store))
+    every = attached + gathered
+    for source in every:
+        # Calendar events and Calendar links are one app to the owner.
+        app = "calendar" if source.get("kind") == "event" else source.get("kind")
+        source["key"] = bool(source.get("primary")) or app in keys or source.get("kind") in keys
+    every.sort(key=lambda s: not s["key"])
+    return every
 
 
 def mirror_projects(changes: list[tuple[str, str, bool]], bots: list[str]) -> None:
