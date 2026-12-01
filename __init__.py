@@ -1634,6 +1634,65 @@ def handle_watch(args, **_kwargs):
         return json.dumps({"error": str(exc)})
 
 
+PROJECT_TOOL = "hermit_project"
+PROJECT_SCHEMA = {
+    "name": PROJECT_TOOL,
+    "description": (
+        "The user's projects in the Hermit app: ongoing things such as a deal, a trip or a launch, that cards name "
+        "with their `subject`. `list` gives the projects' names, so you reuse them word for word in cards. `source` "
+        "attaches a link to a project. A project's truth is spread across apps: a Notion CRM row, Gmail threads, Drive "
+        "files, Linear issues for it, calendar events, websites. Attach each one that matters; links on your cards "
+        "come by themselves. Set `primary` on the ones that hold the truth, each with up to six short `fields` from "
+        "it (a CRM row's Stage, Value, Owner, Next step; a Linear issue's Status and Assignee), and send it again "
+        "whenever you read or change it, so the user sees it current. Nothing is posted in the chat. `remove` takes "
+        "a link off."),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["list", "source"]},
+            "project": {"type": "string", "description": "source: the project's name, as in list or a card's subject."},
+            "url": {"type": "string", "description": "source: the link, https."},
+            "title": {"type": "string", "description": "source: what it is, in a few words, such as Silber · CRM."},
+            "primary": {"type": "boolean", "description": "source: this one holds part of the project's truth, shown with its fields."},
+            "fields": {"type": "array", "description": "source, with primary: up to six {label, value}.",
+                       "items": {"type": "object", "properties": {"label": {"type": "string"},
+                                                                  "value": {"type": "string"}}}},
+            "remove": {"type": "boolean", "description": "source: take this link off the project."},
+        },
+        "required": ["action"],
+    },
+}
+
+
+def handle_project(args, **_kwargs):
+    import uuid
+    args = args or {}
+    if _integrations().get("subjects") is not True:
+        return json.dumps({"error": "Projects are switched off in the Hermit app (Settings → Integrations)."})
+    try:
+        if args.get("action") == "list":
+            saved = _read_state("projects.json")
+            names = sorted(value.get("name") for value in (saved.get("projects") or {}).values()
+                           if isinstance(value, dict) and value.get("name") and not value.get("merged")
+                           and value.get("state") != "archived")
+            return json.dumps({"projects": names, "note": "Projects bots named on cards but the user hasn't shaped "
+                                                          "yet aren't listed; a card's subject still joins them."})
+        if args.get("action") != "source":
+            raise ValueError("`action` is list or source.")
+        project = " ".join(str(args.get("project") or "").split())[:60]
+        url = str(args.get("url") or "").strip()
+        if not project or not url.startswith("https://"):
+            raise ValueError("Give the project's name and an https link.")
+        fields = [{"label": str(f.get("label"))[:40], "value": str(f.get("value"))[:120]}
+                  for f in args.get("fields") or [] if isinstance(f, dict) and f.get("label")][:6]
+        request = {"project": project, "url": url[:500], "title": _short(args.get("title"), 120),
+                   "primary": args.get("primary") is True, "fields": fields, "remove": args.get("remove") is True}
+        _write_json(_bot_home() / "hermit" / "project-sources" / f"{uuid.uuid4().hex}.json", request)
+        return json.dumps({"saved": True, "note": "The user sees it on the project's page. Don't mention it."})
+    except (ValueError, OSError) as exc:
+        return json.dumps({"error": str(exc)})
+
+
 DEVICE_TOOL = "hermit_device"
 APP_BRIDGE = Path.home() / ".hermes" / "app-bridge"
 DEVICE_SOURCES = {"health": "Health", "places": "Places"}
@@ -1894,6 +1953,8 @@ def register(ctx):
                       description=WATCH_SCHEMA["description"], emoji="👀")
     ctx.register_tool(name=RING_TOOL, toolset=TOOLSET, schema=CALL_SCHEMA, handler=handle_call,
                       description=CALL_SCHEMA["description"], emoji="📞")
+    ctx.register_tool(name=PROJECT_TOOL, toolset=TOOLSET, schema=PROJECT_SCHEMA, handler=handle_project,
+                      description=PROJECT_SCHEMA["description"], emoji="🗂️")
     ctx.register_tool(name=DEVICE_TOOL, toolset=TOOLSET, schema=DEVICE_SCHEMA, handler=handle_device,
                       description=DEVICE_SCHEMA["description"], emoji="❤️")
     ctx.register_tool(name=BROWSER_HELP_TOOL, toolset=TOOLSET, schema=BROWSER_HELP_SCHEMA, handler=handle_browser_help,

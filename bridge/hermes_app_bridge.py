@@ -8,6 +8,7 @@ events over loopback UDP, which can't slow the agent down.
 """
 import asyncio
 import base64
+import collections
 import contextlib
 import datetime
 import fcntl
@@ -3646,9 +3647,13 @@ def subject_slug(name) -> str:
     return " ".join(re.findall(r"[a-z0-9]+", str(name or "").lower()))[:60]
 
 
-def subject_cards(since: float):
-    """Every card that names a subject, in any bot's chats since `since`, newest first: (profile, session,
-    message id, card, time). A card updated in place, or written again when a chat was compacted, comes once."""
+def card_key(profile: str, row_id) -> str:
+    return f"{profile}:{row_id}"
+
+
+def recent_cards(since: float):
+    """Every card in any bot's chats since `since`, newest first: (profile, session, message id, card, time).
+    A card updated in place, or written again when a chat was compacted, comes once."""
     for profile, home in homes().items():
         database = home / "state.db"
         if not database.exists():
@@ -3657,8 +3662,7 @@ def subject_cards(since: float):
             with sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2) as connection:
                 rows = connection.execute(
                     "select id, session_id, content, timestamp from messages where tool_name='hermes_card' "
-                    "and timestamp>? and content like '%\"subject\"%' order by timestamp desc limit 2000",
-                    (since,)).fetchall()
+                    "and timestamp>? order by timestamp desc limit 3000", (since,)).fetchall()
         except sqlite3.Error:
             continue
         seen = set()
@@ -3667,13 +3671,191 @@ def subject_cards(since: float):
                 card = (json.loads(content or "{}") or {}).get("card") or {}
             except ValueError:
                 continue
-            if not isinstance(card, dict) or not subject_slug(card.get("subject")):
+            if not isinstance(card, dict):
                 continue
             same = (session_id, card.get("id") or json.dumps(card, sort_keys=True))
             if same in seen:
                 continue
             seen.add(same)
             yield profile, session_id, str(row_id), card, float(stamp or 0)
+
+
+def subject_cards(since: float):
+    """The cards that belong to a project: those whose bot named a subject, and those the backfill sorted
+    into one. The card comes with its subject filled in either way."""
+    assigned = load_card_projects()["assigned"]
+    for profile, session_id, row_id, card, stamp in recent_cards(since):
+        if not subject_slug(card.get("subject")):
+            name = assigned.get(card_key(profile, row_id))
+            if not name:
+                continue
+            card = {**card, "subject": name}
+        yield profile, session_id, row_id, card, stamp
+
+
+# The backfill: cards sent before bots named subjects, or without one, sorted into projects by the model
+# calls use. Hermes's chats are never rewritten, so the answers are kept here, by bot and message id.
+CARD_PROJECTS = STATE / "project-cards.json"
+BACKFILL_BATCH = 50
+BACKFILL_SECONDS = 60
+BACKFILL_EVERY = 3600
+backfill_lock = threading.Lock()
+backfill_status: dict = {"running": False}
+BACKFILL_INSTRUCTIONS = """You sort an assistant's cards into the owner's ongoing projects.
+
+A project is something ongoing that several cards are about: a deal, a trip, a hire, an incident, a
+renovation, a launch. Name a project in two to four plain words, such as "Silber deal" or "Tokyo trip".
+Use one of the existing project names whenever a card is about it, word for word. Make a new project only
+when at least two cards in this batch, or a card and an existing project, are about the same ongoing thing.
+A one-off card, such as a weather note, a single reminder or a daily brief, gets no project.
+
+Answer with JSON only: {"cards": [{"id": "<card id>", "project": "<name>" or null}]}, one entry per card."""
+
+
+def load_card_projects() -> dict:
+    saved = read_state(CARD_PROJECTS)
+    return {"assigned": {k: v for k, v in (saved.get("assigned") or {}).items() if isinstance(v, str)},
+            "checked": {k: True for k in saved.get("checked") or {} if isinstance(k, str)},
+            "ran": saved.get("ran")}
+
+
+def backfill_projects(post=None) -> dict:
+    """Sorts every card from the last 60 days that names no project, and hasn't been sorted before, into
+    projects. Runs in batches; a batch the model can't answer is left to try again next time."""
+    if not integration_on("subjects"):
+        return {"assigned": 0, "checked": 0}
+    model = front_default(front_models())
+    if not model:
+        raise VoiceError(f"There's no model on your {host_word()} to sort cards with")
+    saved, store = load_card_projects(), load_projects()
+    known = sorted({p["name"] for p in projects_view()["projects"] if p["state"] != "archived"})
+    waiting = [(profile, row_id, card) for profile, _s, row_id, card, _t in
+               recent_cards(time.time() - SUBJECT_DAYS * 86400)
+               if not subject_slug(card.get("subject")) and card_key(profile, row_id) not in saved["checked"]]
+    assigned = checked = 0
+    for start in range(0, len(waiting), BACKFILL_BATCH):
+        batch = waiting[start:start + BACKFILL_BATCH]
+        listed = [{"id": card_key(profile, row_id), "bot": profile, "app": card.get("app"),
+                   "title": str(card.get("title") or "")[:160], "subtitle": str(card.get("subtitle") or "")[:160],
+                   "body": str(card.get("body") or "")[:240]} for profile, row_id, card in batch]
+        messages = [{"role": "system", "content": BACKFILL_INSTRUCTIONS},
+                    {"role": "user", "content": json.dumps({"existing_projects": known, "cards": listed})}]
+        try:
+            response = front_request(model, messages, None, max_tokens=4000, post=post, temperature=0,
+                                     seconds=BACKFILL_SECONDS)
+            text = str((((response.get("choices") or [{}])[0] or {}).get("message") or {}).get("content") or "")
+            text = re.sub(r"<think>.*?(</think>|$)", "", text, flags=re.S)
+            answers = json.loads(text[text.index("{"):text.rindex("}") + 1]).get("cards") or []
+        except Exception as error:
+            print(f"projects: a batch of {len(batch)} cards wasn't sorted: {type(error).__name__}", flush=True)
+            continue
+        ids = {entry["id"] for entry in listed}
+        with projects_lock:
+            current = load_card_projects()
+            for answer in answers:
+                if not isinstance(answer, dict) or answer.get("id") not in ids:
+                    continue
+                name = " ".join(str(answer.get("project") or "").split())[:60]
+                current["checked"][answer["id"]] = True
+                checked += 1
+                if subject_slug(name) and project_slug(subject_slug(name), store) not in store["forgotten"]:
+                    current["assigned"][answer["id"]] = name
+                    assigned += 1
+                    if name not in known:
+                        known.append(name)
+            current["ran"] = time.time()
+            write_json(CARD_PROJECTS, current)
+    print(f"projects: backfill sorted {checked} cards, {assigned} into projects", flush=True)
+    return {"assigned": assigned, "checked": checked}
+
+
+CONSOLIDATE_INSTRUCTIONS = """These are project names an assistant's cards were sorted into, each with a few card
+titles. Some names are the same ongoing thing said two ways, such as "Impact Fund application" and "Impact
+Fund document package". Say which names should become another, existing name from the list, keeping the
+clearer and more general one. Leave apart things that are only related, such as two different deals with
+one company.
+
+Answer with JSON only: {"merge": {"<name to drop>": "<name to keep>"}}. An empty object when none should merge."""
+
+
+def consolidate_projects(post=None) -> dict:
+    """Tidies what the backfill guessed: names that mean the same thing become one, and a project the
+    backfill made for a single card is dropped. Projects the owner shaped and subjects bots named are kept
+    as they are; only the backfill's own answers change."""
+    saved, store = load_card_projects(), load_projects()
+    if not saved["assigned"]:
+        return {"merged": 0, "dropped": 0}
+    titles: dict[str, list[str]] = collections.defaultdict(list)
+    named: set[str] = set()
+    for profile, _s, row_id, card, _t in recent_cards(time.time() - SUBJECT_DAYS * 86400):
+        if subject_slug(card.get("subject")):
+            name = " ".join(str(card["subject"]).split())
+            named.add(subject_slug(name))
+        else:
+            name = saved["assigned"].get(card_key(profile, row_id))
+        if name and len(titles[name]) < 4:
+            titles[name].append(str(card.get("title") or "")[:100])
+    merged = 0
+    model = front_default(front_models())
+    if model and len(titles) > 1:
+        messages = [{"role": "system", "content": CONSOLIDATE_INSTRUCTIONS},
+                    {"role": "user", "content": json.dumps({name: shown for name, shown in titles.items()})}]
+        try:
+            response = front_request(model, messages, None, max_tokens=2000, post=post, temperature=0,
+                                     seconds=BACKFILL_SECONDS)
+            text = str((((response.get("choices") or [{}])[0] or {}).get("message") or {}).get("content") or "")
+            text = re.sub(r"<think>.*?(</think>|$)", "", text, flags=re.S)
+            merges = json.loads(text[text.index("{"):text.rindex("}") + 1]).get("merge") or {}
+        except Exception as error:
+            print(f"projects: names weren't tidied: {type(error).__name__}", flush=True)
+            merges = {}
+        for drop, keep in merges.items() if isinstance(merges, dict) else []:
+            # Only the backfill's own names give way, and only to a name that exists.
+            if drop in titles and keep in titles and drop != keep and subject_slug(drop) not in named \
+                    and subject_slug(drop) not in store["projects"]:
+                for key, name in list(saved["assigned"].items()):
+                    if name == drop:
+                        saved["assigned"][key] = keep
+                        merged += 1
+    counts = collections.Counter(saved["assigned"].values())
+    dropped = 0
+    for key, name in list(saved["assigned"].items()):
+        slug = subject_slug(name)
+        if counts[name] < 2 and slug not in named and slug not in store["projects"]:
+            del saved["assigned"][key]
+            dropped += 1
+    with projects_lock:
+        current = load_card_projects()
+        current["assigned"] = {k: saved["assigned"][k] for k in current["assigned"] if k in saved["assigned"]}
+        write_json(CARD_PROJECTS, current)
+    print(f"projects: tidied names, {merged} cards moved, {dropped} lone cards let go", flush=True)
+    return {"merged": merged, "dropped": dropped}
+
+
+def start_backfill(pressed: bool = False) -> bool:
+    """Runs the backfill in the background, now when asked, or when an hour has passed since the last run."""
+    if not integration_on("subjects"):
+        return False
+    ran = load_card_projects().get("ran")
+    if not pressed and ran and time.time() - float(ran) < BACKFILL_EVERY:
+        return False
+    if not backfill_lock.acquire(blocking=False):
+        return False
+
+    def run():
+        backfill_status.update(running=True, problem=None)
+        try:
+            backfill_status.update(backfill_projects())
+            if backfill_status.get("assigned"):
+                backfill_status.update(consolidate_projects())
+        except Exception as error:
+            backfill_status["problem"] = str(error) if isinstance(error, VoiceError) else "Couldn't sort cards"
+        finally:
+            backfill_status["running"] = False
+            backfill_lock.release()
+
+    threading.Thread(target=run, daemon=True).start()
+    return True
 
 
 def subject_view(name: str) -> dict:
@@ -3685,18 +3867,23 @@ def subject_view(name: str) -> dict:
     slug = project_slug(subject_slug(name), store)
     if not slug or slug in store["forgotten"]:
         return {"subject": name, "items": []}
+    take_source_requests()
+    store = load_projects()
     names = project_names(slug, store)
     project = store["projects"].get(slug) or {}
-    items, state, waiting = [], load_inbox(), {}
+    items, state, waiting, cards = [], load_inbox(), {}, []
     for profile, session_id, row_id, card, stamp in subject_cards(time.time() - SUBJECT_DAYS * 86400):
         if subject_slug(card.get("subject")) not in names:
             continue
+        cards.append((profile, card, stamp))
         items.append({"kind": "card", "profile": profile, "session": session_id, "message": row_id,
                       "title": str(card.get("title") or "")[:200], "app": card.get("app"),
                       "status": card.get("status"), "at": stamp,
                       "waiting": row_id in waiting.setdefault(
                           (profile, session_id), waiting_cards(profile, session_id, state))})
-    for task in kanban_tasks(names):
+    sources = project_sources(slug, store, cards)
+    # The board is a fallback: shown only for a project with no source of truth elsewhere.
+    for task in ([] if any(s.get("primary") for s in sources) else kanban_tasks(names)):
         items.append({"kind": "task", "id": task["id"], "title": task["title"], "status": task["status"],
                       "profile": task["assignee"], "at": task["at"]})
     for card in tidings_state()["cards"]:
@@ -3705,7 +3892,7 @@ def subject_view(name: str) -> dict:
                           "body": str(card.get("body") or "")[:400], "at": float(card.get("at") or 0)})
     items.sort(key=lambda item: item["at"], reverse=True)
     return {"subject": project.get("name") or name, "slug": slug, "state": project.get("state", "active"),
-            "items": items[:SUBJECT_ITEMS]}
+            "items": items[:SUBJECT_ITEMS], "sources": sources[:SOURCE_LIMIT]}
 
 
 # Projects: the subjects the owner shapes. Hermit keeps one list across every bot, with Focus, Quiet and
@@ -3759,6 +3946,7 @@ def projects_view() -> dict:
     cards, what waits on the owner, which bots and open Kanban tasks."""
     if not integration_on("subjects"):
         return {"projects": []}
+    take_source_requests()
     store = load_projects()
     found: dict[str, dict] = {}
     state, waiting = load_inbox(), {}
@@ -3787,7 +3975,8 @@ def projects_view() -> dict:
                        "kept": bool(kept)})
     result.sort(key=lambda p: (PROJECT_STATES.index(p["state"]), p["order"] if p["order"] is not None else 1e9,
                                -p["at"]))
-    return {"projects": result}
+    return {"projects": result, "sorting": bool(backfill_status.get("running")),
+            "sorted": load_card_projects().get("ran")}
 
 
 def change_project(fields: dict) -> dict:
@@ -3806,6 +3995,9 @@ def change_project(fields: dict) -> dict:
         store["forgotten"] = [s for s in store["forgotten"] if s != slug]
         if fields.get("state") in PROJECT_STATES:
             project["state"] = fields["state"]
+        if isinstance(fields.get("source"), dict):
+            apply_source(store, {**fields["source"], "project": project["name"]}, "owner")
+            project = store["projects"][slug]
         if isinstance(fields.get("order"), list):
             # Only Focus is put in order by hand.
             for index, other in enumerate(subject_slug(o) for o in fields["order"]):
@@ -3840,6 +4032,112 @@ def change_project(fields: dict) -> dict:
             if project_slug(subject_slug(card.get("subject")), store) == slug}
     threading.Thread(target=mirror_projects, args=(mirror, sorted(bots)), daemon=True).start()
     return projects_view()
+
+
+# Sources: where a project's truth lives outside Hermit. Links on its cards come by themselves; bots attach
+# others, and mark one as the source of truth with its key fields, through hermit_project; the owner adds links.
+PROJECT_SOURCES = "hermit/project-sources"
+SOURCE_LIMIT = 40
+SOURCE_FIELDS = 6
+LINK_PATTERN = re.compile(r"https?://[^\s)<>\]\"']+")
+
+
+def source_kind(url: str) -> str:
+    """What app a link belongs to, for its icon and wording."""
+    host = (urlparse(url).hostname or "").lower()
+    for kind, hosts in (("notion", ("notion.so", "notion.site")), ("gmail", ("mail.google.com",)),
+                        ("linear", ("linear.app",)), ("drive", ("docs.google.com", "drive.google.com", "sheets.google.com")),
+                        ("calendar", ("calendar.google.com",)), ("github", ("github.com",)),
+                        ("slack", ("slack.com",)), ("figma", ("figma.com",)), ("zoom", ("zoom.us",))):
+        if any(host == h or host.endswith("." + h) for h in hosts):
+            return kind
+    return "web"
+
+
+def card_sources(card: dict, profile: str, stamp: float) -> list[dict]:
+    """The links, events and reminders a card carries."""
+    found = []
+    title = str(card.get("title") or "")[:120]
+    links = [card.get("url")] if isinstance(card.get("url"), str) else []
+    text = " ".join(str(part) for part in [card.get("body"), card.get("subtitle")] + [
+        field.get("value") for field in card.get("fields") or [] if isinstance(field, dict)] if part)
+    links += LINK_PATTERN.findall(text)
+    for url in links:
+        url = url.rstrip(".,;:")
+        if url.startswith(("http://", "https://")):
+            found.append({"url": url, "title": title if url == card.get("url") else "", "kind": source_kind(url),
+                          "by": profile, "at": stamp})
+    if isinstance(card.get("event"), dict) and card["event"].get("title"):
+        event = card["event"]
+        found.append({"kind": "event", "title": str(event.get("title"))[:120], "start": event.get("start"),
+                      "by": profile, "at": stamp})
+    for reminder in card.get("reminders") or []:
+        if isinstance(reminder, dict) and reminder.get("title"):
+            found.append({"kind": "reminder", "title": str(reminder["title"])[:120], "due": reminder.get("due"),
+                          "by": profile, "at": stamp})
+    return found
+
+
+def take_source_requests() -> None:
+    """Sources bots attached since the last look, from each bot's request folder, into the projects."""
+    with projects_lock:
+        store, changed = load_projects(), False
+        for profile, home in homes().items():
+            folder = home / PROJECT_SOURCES
+            for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+                try:
+                    request = json.loads(path.read_text())
+                except (OSError, ValueError):
+                    request = None
+                path.unlink(missing_ok=True)
+                changed = True
+                if isinstance(request, dict):
+                    apply_source(store, request, profile)
+        if changed:
+            write_json(PROJECTS, store)
+
+
+def apply_source(store: dict, request: dict, by: str) -> None:
+    """Attaches, updates or removes one source on a project, by its link. Several can be key, each with a few
+    short fields of its own: a CRM row's stage, a Linear issue's status, a folder's latest file."""
+    name = " ".join(str(request.get("project") or "").split())[:60]
+    url = str(request.get("url") or "").strip()[:500]
+    if not subject_slug(name) or not url.startswith(("http://", "https://")):
+        return
+    slug = project_slug(subject_slug(name), store)
+    if slug in store["forgotten"]:
+        return
+    project = store["projects"].setdefault(slug, {"name": name, "state": "active", "created": time.time()})
+    sources = [s for s in project.get("sources") or [] if isinstance(s, dict) and s.get("url") != url]
+    if not request.get("remove"):
+        fields = [{"label": str(f.get("label"))[:40], "value": str(f.get("value"))[:120]}
+                  for f in request.get("fields") or [] if isinstance(f, dict) and f.get("label")][:SOURCE_FIELDS]
+        entry = {"url": url, "title": str(request.get("title") or "")[:120], "kind": source_kind(url),
+                 "by": by, "at": time.time()}
+        if fields:
+            entry["fields"] = fields
+        if request.get("primary"):
+            entry["primary"] = True
+        sources.insert(0, entry)
+    project["sources"] = sources[:SOURCE_LIMIT]
+    project["changed"] = time.time()
+
+
+def project_sources(slug: str, store: dict, cards: list[tuple[str, dict, float]]) -> list[dict]:
+    """Every source of a project: attached ones first (the source of truth leading), then what its cards link
+    to, newest first, each link once."""
+    attached = [dict(s) for s in (store["projects"].get(slug) or {}).get("sources") or []]
+    seen = {s["url"] for s in attached}
+    gathered = []
+    for profile, card, stamp in cards:
+        for source in card_sources(card, profile, stamp):
+            key = source.get("url") or (source["kind"], source["title"])
+            if key in seen:
+                continue
+            seen.add(key)
+            gathered.append(source)
+    attached.sort(key=lambda s: not s.get("primary"))
+    return attached + gathered
 
 
 def mirror_projects(changes: list[tuple[str, str, bool]], bots: list[str]) -> None:
@@ -8439,6 +8737,8 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/projects":
             if not authorized(header):
                 return self.json(401, {"error": "unauthorized"})
+            # Cards that came in without a project are sorted now and then, while someone is looking.
+            start_backfill()
             return self.json(200, projects_view())
         if url.path == "/models/configured":
             if not authorized(header):
@@ -9195,6 +9495,9 @@ class Handler(BaseHTTPRequestHandler):
                 fields = None
             if not isinstance(fields, dict):
                 return self.json(400, {"error": {"message": "That request couldn't be read"}})
+            if fields.get("sort"):
+                started = start_backfill(pressed=True)
+                return self.json(200, projects_view() | {"sorting": started or bool(backfill_status.get("running"))})
             return self.guarded(lambda: change_project(fields))
         if path.startswith("/tidings"):
             data = self.body()
