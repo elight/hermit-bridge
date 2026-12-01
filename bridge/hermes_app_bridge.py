@@ -3646,14 +3646,9 @@ def subject_slug(name) -> str:
     return " ".join(re.findall(r"[a-z0-9]+", str(name or "").lower()))[:60]
 
 
-def subject_view(name: str) -> dict:
-    """Everything about one subject: the cards that name it in any bot's chats, newest first, with whether
-    each still waits on the owner, and the Tidings cards about it."""
-    slug = subject_slug(name)
-    if not slug or not integration_on("subjects"):
-        return {"subject": name, "items": []}
-    items, since = [], time.time() - SUBJECT_DAYS * 86400
-    state, waiting = load_inbox(), {}
+def subject_cards(since: float):
+    """Every card that names a subject, in any bot's chats since `since`, newest first: (profile, session,
+    message id, card, time). A card updated in place, or written again when a chat was compacted, comes once."""
     for profile, home in homes().items():
         database = home / "state.db"
         if not database.exists():
@@ -3662,7 +3657,7 @@ def subject_view(name: str) -> dict:
             with sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2) as connection:
                 rows = connection.execute(
                     "select id, session_id, content, timestamp from messages where tool_name='hermes_card' "
-                    "and timestamp>? and content like '%\"subject\"%' order by timestamp desc limit 400",
+                    "and timestamp>? and content like '%\"subject\"%' order by timestamp desc limit 2000",
                     (since,)).fetchall()
         except sqlite3.Error:
             continue
@@ -3672,24 +3667,209 @@ def subject_view(name: str) -> dict:
                 card = (json.loads(content or "{}") or {}).get("card") or {}
             except ValueError:
                 continue
-            if not isinstance(card, dict) or subject_slug(card.get("subject")) != slug:
+            if not isinstance(card, dict) or not subject_slug(card.get("subject")):
                 continue
-            # A card updated in place, or written again when the chat was compacted, shows once.
             same = (session_id, card.get("id") or json.dumps(card, sort_keys=True))
             if same in seen:
                 continue
             seen.add(same)
-            items.append({"kind": "card", "profile": profile, "session": session_id, "message": str(row_id),
-                          "title": str(card.get("title") or "")[:200], "app": card.get("app"),
-                          "status": card.get("status"), "at": float(stamp or 0),
-                          "waiting": str(row_id) in waiting.setdefault(
-                              (profile, session_id), waiting_cards(profile, session_id, state))})
+            yield profile, session_id, str(row_id), card, float(stamp or 0)
+
+
+def subject_view(name: str) -> dict:
+    """Everything about one project: the cards that name it in any bot's chats, newest first, with whether
+    each still waits on the owner, its Kanban tasks, and the Tidings cards about it."""
+    if not integration_on("subjects"):
+        return {"subject": name, "items": []}
+    store = load_projects()
+    slug = project_slug(subject_slug(name), store)
+    if not slug or slug in store["forgotten"]:
+        return {"subject": name, "items": []}
+    names = project_names(slug, store)
+    project = store["projects"].get(slug) or {}
+    items, state, waiting = [], load_inbox(), {}
+    for profile, session_id, row_id, card, stamp in subject_cards(time.time() - SUBJECT_DAYS * 86400):
+        if subject_slug(card.get("subject")) not in names:
+            continue
+        items.append({"kind": "card", "profile": profile, "session": session_id, "message": row_id,
+                      "title": str(card.get("title") or "")[:200], "app": card.get("app"),
+                      "status": card.get("status"), "at": stamp,
+                      "waiting": row_id in waiting.setdefault(
+                          (profile, session_id), waiting_cards(profile, session_id, state))})
+    for task in kanban_tasks(names):
+        items.append({"kind": "task", "id": task["id"], "title": task["title"], "status": task["status"],
+                      "profile": task["assignee"], "at": task["at"]})
     for card in tidings_state()["cards"]:
-        if slug in (subject_slug(card.get("subject")), subject_slug(card.get("key"))):
+        if names & {subject_slug(card.get("subject")), subject_slug(card.get("key"))}:
             items.append({"kind": "tiding", "id": card.get("id"), "title": str(card.get("title") or "")[:200],
                           "body": str(card.get("body") or "")[:400], "at": float(card.get("at") or 0)})
     items.sort(key=lambda item: item["at"], reverse=True)
-    return {"subject": name, "items": items[:SUBJECT_ITEMS]}
+    return {"subject": project.get("name") or name, "slug": slug, "state": project.get("state", "active"),
+            "items": items[:SUBJECT_ITEMS]}
+
+
+# Projects: the subjects the owner shapes. Hermit keeps one list across every bot, with Focus, Quiet and
+# Archived, and mirrors each project it keeps into the Hermes Projects of the bots that work on it, so they
+# show in Hermes Desktop and Kanban boards can be bound to them. It never moves a chat into a project.
+PROJECTS = STATE / "projects.json"
+PROJECT_STATES = ("focus", "active", "quiet", "archived")
+projects_lock = threading.Lock()
+
+
+def load_projects() -> dict:
+    saved = read_state(PROJECTS)
+    projects = {slug: value for slug, value in (saved.get("projects") or {}).items()
+                if isinstance(value, dict) and subject_slug(slug) == slug}
+    return {"projects": projects, "forgotten": [s for s in saved.get("forgotten") or [] if isinstance(s, str)]}
+
+
+def project_slug(slug: str, store: dict) -> str:
+    """The project a name belongs to, following merges."""
+    for _ in range(5):
+        target = next((key for key, value in store["projects"].items() if slug in (value.get("aliases") or [])), None)
+        if not target or target == slug:
+            break
+        slug = target
+    return slug
+
+
+def project_names(slug: str, store: dict) -> set[str]:
+    """Every name a project answers to: its own and the ones merged into it."""
+    return {slug, *(store["projects"].get(slug, {}).get("aliases") or [])}
+
+
+def kanban_tasks(names: set[str]) -> list[dict]:
+    """Tasks on the default Kanban board whose tenant names this project."""
+    database = HOME / "kanban.db"
+    if not database.exists():
+        return []
+    try:
+        with sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2) as connection:
+            rows = connection.execute(
+                "select id, title, status, assignee, tenant, coalesce(completed_at, started_at, created_at) "
+                "from tasks where tenant is not null and status != 'archived' limit 2000").fetchall()
+    except sqlite3.Error:
+        return []
+    return [{"id": row[0], "title": str(row[1] or "")[:200], "status": row[2], "assignee": row[3],
+             "at": float(row[5] or 0)} for row in rows if subject_slug(row[4]) in names]
+
+
+def projects_view() -> dict:
+    """Every project: the ones kept here, and the subjects bots named in the last 60 days, with how many
+    cards, what waits on the owner, which bots and open Kanban tasks."""
+    if not integration_on("subjects"):
+        return {"projects": []}
+    store = load_projects()
+    found: dict[str, dict] = {}
+    state, waiting = load_inbox(), {}
+    for profile, session_id, row_id, card, stamp in subject_cards(time.time() - SUBJECT_DAYS * 86400):
+        slug = project_slug(subject_slug(card.get("subject")), store)
+        entry = found.setdefault(slug, {"name": " ".join(str(card.get("subject")).split())[:60], "cards": 0,
+                                        "waiting": 0, "bots": set(), "at": 0.0})
+        entry["cards"] += 1
+        entry["bots"].add(profile)
+        entry["at"] = max(entry["at"], stamp)
+        if row_id in waiting.setdefault((profile, session_id), waiting_cards(profile, session_id, state)):
+            entry["waiting"] += 1
+    result = []
+    for slug in set(found) | set(store["projects"]):
+        if slug in store["forgotten"]:
+            continue
+        kept, seen = store["projects"].get(slug) or {}, found.get(slug) or {}
+        if kept.get("merged"):
+            continue
+        tasks = [task for task in kanban_tasks(project_names(slug, store)) if task["status"] != "done"]
+        result.append({"slug": slug, "name": kept.get("name") or seen.get("name") or slug,
+                       "state": kept.get("state", "active"), "order": kept.get("order"),
+                       "cards": seen.get("cards", 0), "waiting": seen.get("waiting", 0),
+                       "bots": sorted(seen.get("bots", set()) | set(kept.get("bots") or [])),
+                       "tasks": len(tasks), "at": max(seen.get("at", 0.0), float(kept.get("changed") or 0)),
+                       "kept": bool(kept)})
+    result.sort(key=lambda p: (PROJECT_STATES.index(p["state"]), p["order"] if p["order"] is not None else 1e9,
+                               -p["at"]))
+    return {"projects": result}
+
+
+def change_project(fields: dict) -> dict:
+    """Shapes one project, by its name: create, rename, Focus / Active / Quiet / Archived, order, merge into
+    another, or forget (its cards stay, they just stop being gathered). The Hermes Projects follow."""
+    if not integration_on("subjects"):
+        raise VoiceError("Turn on Projects in Settings first.")
+    name = " ".join(str(fields.get("name") or "").split())[:60]
+    if not subject_slug(name):
+        raise VoiceError("A project needs a name.")
+    with projects_lock:
+        store = load_projects()
+        slug = project_slug(subject_slug(name), store)
+        project = store["projects"].setdefault(slug, {"name": name, "state": "active", "created": time.time()})
+        project["changed"] = time.time()
+        store["forgotten"] = [s for s in store["forgotten"] if s != slug]
+        if fields.get("state") in PROJECT_STATES:
+            project["state"] = fields["state"]
+        if isinstance(fields.get("order"), list):
+            # Only Focus is put in order by hand.
+            for index, other in enumerate(subject_slug(o) for o in fields["order"]):
+                if other:
+                    store["projects"].setdefault(other, {"name": other, "state": "focus", "created": time.time()})
+                    store["projects"][other]["order"] = index
+        if (renamed := " ".join(str(fields.get("rename") or "").split())[:60]) and subject_slug(renamed):
+            project["name"] = renamed
+            if subject_slug(renamed) != slug:
+                # The new name is how bots will say it from now on; the old one still finds it.
+                new = subject_slug(renamed)
+                store["projects"][new] = {**project, "aliases": sorted(set(project.get("aliases") or []) | {slug})}
+                store["projects"][slug] = {"name": project["name"], "merged": new, "changed": time.time()}
+                slug, project = new, store["projects"][new]
+        if (into := subject_slug(fields.get("merge_into"))) and into != slug:
+            target = store["projects"].setdefault(into, {"name": str(fields["merge_into"])[:60], "state": "active",
+                                                         "created": time.time()})
+            target["aliases"] = sorted(set(target.get("aliases") or []) | {slug} | set(project.get("aliases") or []))
+            store["projects"][slug] = {"name": project.get("name"), "merged": into, "changed": time.time()}
+            mirror = [(slug, project.get("name"), True)]
+            slug, project = into, target
+        else:
+            mirror = []
+        if fields.get("forget"):
+            store["forgotten"].append(slug)
+            store["projects"].pop(slug, None)
+            mirror.append((slug, name, True))
+        else:
+            mirror.append((slug, project["name"], project.get("state") == "archived"))
+        write_json(PROJECTS, store)
+    bots = {p for p, _s, _r, card, _t in subject_cards(time.time() - SUBJECT_DAYS * 86400)
+            if project_slug(subject_slug(card.get("subject")), store) == slug}
+    threading.Thread(target=mirror_projects, args=(mirror, sorted(bots)), daemon=True).start()
+    return projects_view()
+
+
+def mirror_projects(changes: list[tuple[str, str, bool]], bots: list[str]) -> None:
+    """Keeps each bot's Hermes Projects in step: a project with the same slug, its name, archived or not. A
+    project left behind by a merge or forgotten is archived there, never deleted."""
+    for profile in bots:
+        home = homes().get(profile)
+        if not home:
+            continue
+        scope = {} if is_standalone(home) or profile == "default" else {"profile": profile}
+        at = home if is_standalone(home) else None
+        for words, name, archived in changes:
+            # Hermes's slugs are lowercase words joined by hyphens.
+            slug = words.replace(" ", "-")[:64]
+            try:
+                try:
+                    current = gateway_rpc("projects.get", at, id=slug, **scope).get("project")
+                except Exception:
+                    current = None
+                if current is None:
+                    if archived:
+                        continue
+                    current = gateway_rpc("projects.create", at, name=name, slug=slug,
+                                          description="Kept in step by Hermit", **scope).get("project") or {}
+                elif current.get("name") != name:
+                    gateway_rpc("projects.update", at, id=slug, name=name, **scope)
+                if bool(current.get("archived")) != archived:
+                    gateway_rpc("projects.archive", at, id=slug, restore=not archived, **scope)
+            except Exception as error:
+                print(f"projects: couldn't keep {profile}'s {slug} in step: {type(error).__name__}: {error}", flush=True)
 
 
 def waiting_cards(profile: str, session_id: str, state: dict) -> set[str]:
@@ -8256,6 +8436,10 @@ class Handler(BaseHTTPRequestHandler):
             if not authorized(header):
                 return self.json(401, {"error": "unauthorized"})
             return self.json(200, subject_view((query.get("name") or [""])[0]))
+        if url.path == "/projects":
+            if not authorized(header):
+                return self.json(401, {"error": "unauthorized"})
+            return self.json(200, projects_view())
         if url.path == "/models/configured":
             if not authorized(header):
                 return self.json(401, {"error": "unauthorized"})
@@ -9001,6 +9185,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.group_action(path, header)
         if path == "/models/default":
             return self.default_model(header)
+        if path == "/projects":
+            data = self.body()
+            if not authorized(header):
+                return self.json(401, {"error": "unauthorized"})
+            try:
+                fields = json.loads(data or b"{}")
+            except ValueError:
+                fields = None
+            if not isinstance(fields, dict):
+                return self.json(400, {"error": {"message": "That request couldn't be read"}})
+            return self.guarded(lambda: change_project(fields))
         if path.startswith("/tidings"):
             data = self.body()
             if not authorized(header):
