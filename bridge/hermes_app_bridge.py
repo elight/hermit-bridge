@@ -140,7 +140,8 @@ SIGNALS_STATE = STATE / "signals.json"
 # Switches the plugin enforces on the Mac. Anything else the app sends is ignored.
 MAC_INTEGRATIONS = ("messagesRead", "notes")
 # Switches an app that doesn't know them yet leaves as they were, so an older copy can't turn one off.
-KEPT_INTEGRATIONS = ("recaps", "macCalls", "macDictation", "dictationTidy", "terminal", "cardActions", "botBrowser")
+KEPT_INTEGRATIONS = ("recaps", "macCalls", "macDictation", "dictationTidy", "terminal", "cardActions", "botBrowser",
+                     "subjects")
 # Switches that are on until someone turns them off.
 ON_UNLESS_OFF = ("macCalls", "macDictation", "dictationTidy")
 # Works for anyone. Rules for your own workspaces go in links.json.
@@ -3634,6 +3635,72 @@ def session_counts(home: pathlib.Path, session_id: str, read_at: float,
         need["fresh"] = fresh
         needs.append(need)
     return unread, needs
+
+
+SUBJECT_DAYS = 60
+SUBJECT_ITEMS = 80
+
+
+def subject_slug(name) -> str:
+    """A subject as it's compared: lowercase words, so "Tokyo Trip", "tokyo-trip" and "tokyo trip" are one."""
+    return " ".join(re.findall(r"[a-z0-9]+", str(name or "").lower()))[:60]
+
+
+def subject_view(name: str) -> dict:
+    """Everything about one subject: the cards that name it in any bot's chats, newest first, with whether
+    each still waits on the owner, and the Tidings cards about it."""
+    slug = subject_slug(name)
+    if not slug or not integration_on("subjects"):
+        return {"subject": name, "items": []}
+    items, since = [], time.time() - SUBJECT_DAYS * 86400
+    state, waiting = load_inbox(), {}
+    for profile, home in homes().items():
+        database = home / "state.db"
+        if not database.exists():
+            continue
+        try:
+            with sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2) as connection:
+                rows = connection.execute(
+                    "select id, session_id, content, timestamp from messages where tool_name='hermes_card' "
+                    "and timestamp>? and content like '%\"subject\"%' order by timestamp desc limit 400",
+                    (since,)).fetchall()
+        except sqlite3.Error:
+            continue
+        seen = set()
+        for row_id, session_id, content, stamp in rows:
+            try:
+                card = (json.loads(content or "{}") or {}).get("card") or {}
+            except ValueError:
+                continue
+            if not isinstance(card, dict) or subject_slug(card.get("subject")) != slug:
+                continue
+            # A card updated in place, or written again when the chat was compacted, shows once.
+            same = (session_id, card.get("id") or json.dumps(card, sort_keys=True))
+            if same in seen:
+                continue
+            seen.add(same)
+            items.append({"kind": "card", "profile": profile, "session": session_id, "message": str(row_id),
+                          "title": str(card.get("title") or "")[:200], "app": card.get("app"),
+                          "status": card.get("status"), "at": float(stamp or 0),
+                          "waiting": str(row_id) in waiting.setdefault(
+                              (profile, session_id), waiting_cards(profile, session_id, state))})
+    for card in tidings_state()["cards"]:
+        if slug in (subject_slug(card.get("subject")), subject_slug(card.get("key"))):
+            items.append({"kind": "tiding", "id": card.get("id"), "title": str(card.get("title") or "")[:200],
+                          "body": str(card.get("body") or "")[:400], "at": float(card.get("at") or 0)})
+    items.sort(key=lambda item: item["at"], reverse=True)
+    return {"subject": name, "items": items[:SUBJECT_ITEMS]}
+
+
+def waiting_cards(profile: str, session_id: str, state: dict) -> set[str]:
+    """The cards in one session still waiting on the owner, by message id, as the inbox works it out."""
+    home = homes().get(profile)
+    if not home:
+        return set()
+    key = inbox_key(profile, session_id)
+    closed = {k.rsplit(":", 1)[1] for k in state.get("closed", {}) if k.startswith(f"{key}:")}
+    _unread, needs = session_counts(home, session_id, 0, closed)
+    return {str(need.get("card")) for need in needs if need.get("card")}
 
 
 def card_identity(content: str | None) -> tuple[str, str]:
@@ -8185,6 +8252,10 @@ class Handler(BaseHTTPRequestHandler):
             if not authorized(header):
                 return self.json(401, {"error": "unauthorized"})
             return self.json(200, tidings_view())
+        if url.path == "/subject":
+            if not authorized(header):
+                return self.json(401, {"error": "unauthorized"})
+            return self.json(200, subject_view((query.get("name") or [""])[0]))
         if url.path == "/models/configured":
             if not authorized(header):
                 return self.json(401, {"error": "unauthorized"})

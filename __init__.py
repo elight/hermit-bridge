@@ -206,6 +206,10 @@ SCHEMA = {
                 "For a card you'll update later, such as a deploy, a delivery or a long job: a short id like "
                 "deploy-142. Sending another card with the same id in this chat replaces the earlier one in place, "
                 "so give it the full new state, not only what changed.")},
+            "subject": {"type": "string", "description": (
+                "What the card is about, in two to four plain words, such as Tokyo trip, Contoso renewal or "
+                "Checkout outage. Use the same words every time the same thing comes up, in any chat and from any "
+                "bot, so the owner can see everything about it in one place. Leave it out for a one-off.")},
             "data": {"type": "object", "description": "The values a kind's {{bindings}} read."},
             "actions": {
                 "type": "array",
@@ -382,6 +386,8 @@ def build_card(args):
         if not CARD_ID.fullmatch(ident):
             raise ValueError("id has to be lowercase letters, digits, dashes and underscores, such as deploy-142")
         card["id"] = ident
+    if (subject := _text(args.get("subject"))):
+        card["subject"] = " ".join(subject.split())[:60]
     for key in ("subtitle", "body", "status"):
         if (value := _text(args.get(key))):
             card[key] = value
