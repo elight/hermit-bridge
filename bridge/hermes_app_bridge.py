@@ -630,7 +630,7 @@ def bot_details(name: str, home: pathlib.Path) -> dict:
     database = home / "state.db"
     if database.exists():
         try:
-            with sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2) as connection:
+            with read_only(database) as connection:
                 row = connection.execute(
                     "select count(*), coalesce(sum(message_count),0), "
                     "coalesce(sum(input_tokens+output_tokens),0), coalesce(sum(estimated_cost_usd),0), "
@@ -2649,7 +2649,7 @@ def search_messages(text: str) -> list[dict]:
         if not database.exists():
             continue
         try:
-            with sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2) as connection:
+            with read_only(database) as connection:
                 columns = {row[1] for row in connection.execute("pragma table_info(messages)")}
                 # Hidden turns, notifications and the like never show in a chat, so they can't be opened.
                 plain = " and m.display_kind is null" if "display_kind" in columns else ""
@@ -3010,7 +3010,7 @@ def archived_sessions(profile: str) -> list[dict]:
     if not database.exists():
         return []
     try:
-        with sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2) as connection:
+        with read_only(database) as connection:
             rows = connection.execute(
                 """select id, title, source, coalesce(last_activity_at, started_at), message_count
                    from sessions where archived = 1 and coalesce(source, '') != 'cron'
@@ -3062,7 +3062,7 @@ def set_tidy_routine(profile: str, routine: str, on: bool) -> list[str]:
 def finished_runs(database: pathlib.Path, routines: set[str], since: float) -> list[tuple[str, float, float]]:
     """A profile's finished, unarchived runs of these routines: id, start and end."""
     try:
-        with sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2) as connection:
+        with read_only(database) as connection:
             rows = connection.execute(
                 """select id, title, started_at, ended_at from sessions
                    where source = 'cron' and archived = 0 and coalesce(pinned, 0) = 0
@@ -3078,7 +3078,7 @@ def sessions_opened_during(database: pathlib.Path, runs: list[tuple[str, float, 
     if not runs:
         return []
     try:
-        with sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2) as connection:
+        with read_only(database) as connection:
             rows = connection.execute(
                 """select id, started_at from sessions
                    where source = 'tool' and archived = 0 and coalesce(pinned, 0) = 0
@@ -3183,7 +3183,7 @@ def solo_card_action(profile: str, session_id: str, card_id: str, label: str) ->
     if not str(card_id).isdigit() or not database.exists():
         return None
     try:
-        with sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2) as connection:
+        with read_only(database) as connection:
             row = connection.execute("select content from messages where id=? and session_id=? and tool_name='hermes_card'",
                                      (int(card_id), session_id)).fetchone()
         card = json.loads(row[0]).get("card") if row else None
@@ -3358,7 +3358,7 @@ def bot_chat_session(profile: str) -> str | None:
     if not database.exists():
         return None
     try:
-        with sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2) as connection:
+        with read_only(database) as connection:
             row = connection.execute("select id from sessions where title='Bot Chat' order by started_at desc limit 1").fetchone()
             if not row:
                 return None
@@ -3492,7 +3492,7 @@ def growth(home: pathlib.Path) -> dict:
         return result
     since = time.time() - GROWTH_DAYS * 86400
     try:
-        with sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2) as connection:
+        with read_only(database) as connection:
             rows = connection.execute(
                 "select tool_name, content, timestamp from messages where role='tool' and timestamp>? "
                 "and tool_name in ('skill_view', 'skill_manage', 'memory') order by timestamp", (since,)).fetchall()
@@ -3593,7 +3593,7 @@ def session_counts(home: pathlib.Path, session_id: str, read_at: float,
     silent = tuple(SILENT_REPLIES)
     marks = ",".join("?" * len(silent))
     try:
-        with sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2) as connection:
+        with read_only(database) as connection:
             unread = connection.execute(
                 f"""select count(*) from messages where session_id=? and role='assistant' and timestamp>?
                     and tool_calls is null and trim(coalesce(content,''))!='' and trim(content) not in ({marks})""",
@@ -3659,7 +3659,7 @@ def recent_cards(since: float):
         if not database.exists():
             continue
         try:
-            with sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2) as connection:
+            with read_only(database) as connection:
                 rows = connection.execute(
                     "select id, session_id, content, timestamp from messages where tool_name='hermes_card' "
                     "and timestamp>? order by timestamp desc limit 3000", (since,)).fetchall()
@@ -3879,8 +3879,7 @@ def subject_view(name: str) -> dict:
         items.append({"kind": "card", "profile": profile, "session": session_id, "message": row_id,
                       "title": str(card.get("title") or "")[:200], "app": card.get("app"),
                       "status": card.get("status"), "at": stamp,
-                      "waiting": row_id in waiting.setdefault(
-                          (profile, session_id), waiting_cards(profile, session_id, state))})
+                      "waiting": row_id in session_waiting(waiting, profile, session_id, state)})
     sources = project_sources(slug, store, cards)
     # The board is a fallback: shown only for a project with no source of truth elsewhere.
     for task in ([] if any(s.get("key") for s in sources) else kanban_tasks(names)):
@@ -3953,7 +3952,7 @@ def kanban_tasks(names: set[str]) -> list[dict]:
     if not database.exists():
         return []
     try:
-        with sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2) as connection:
+        with read_only(database) as connection:
             rows = connection.execute(
                 "select id, title, status, assignee, tenant, coalesce(completed_at, started_at, created_at) "
                 "from tasks where tenant is not null and status != 'archived' limit 2000").fetchall()
@@ -3979,7 +3978,9 @@ def projects_view() -> dict:
         entry["cards"] += 1
         entry["bots"].add(profile)
         entry["at"] = max(entry["at"], stamp)
-        if row_id in waiting.setdefault((profile, session_id), waiting_cards(profile, session_id, state)):
+        if (profile, session_id) not in waiting:
+            waiting[(profile, session_id)] = waiting_cards(profile, session_id, state)
+        if row_id in waiting[(profile, session_id)]:
             entry["waiting"] += 1
     result = []
     for slug in set(found) | set(store["projects"]):
@@ -4215,6 +4216,13 @@ def mirror_projects(changes: list[tuple[str, str, bool]], bots: list[str]) -> No
                 print(f"projects: couldn't keep {profile}'s {slug} in step: {type(error).__name__}: {error}", flush=True)
 
 
+def session_waiting(cache: dict, profile: str, session_id: str, state: dict) -> set[str]:
+    """`waiting_cards`, worked out once per session for one page."""
+    if (profile, session_id) not in cache:
+        cache[(profile, session_id)] = waiting_cards(profile, session_id, state)
+    return cache[(profile, session_id)]
+
+
 def waiting_cards(profile: str, session_id: str, state: dict) -> set[str]:
     """The cards in one session still waiting on the owner, by message id, as the inbox works it out."""
     home = homes().get(profile)
@@ -4224,6 +4232,18 @@ def waiting_cards(profile: str, session_id: str, state: dict) -> set[str]:
     closed = {k.rsplit(":", 1)[1] for k in state.get("closed", {}) if k.startswith(f"{key}:")}
     _unread, needs = session_counts(home, session_id, 0, closed)
     return {str(need.get("card")) for need in needs if need.get("card")}
+
+
+@contextlib.contextmanager
+def read_only(database: pathlib.Path):
+    """A read-only connection to a Hermes database, closed on the way out. `with sqlite3.connect(...)` only ends
+    a transaction: the file stayed open until the garbage collector got round to it, and a page that read every
+    bot's chats left so many open that the bridge ran out of files and stopped answering."""
+    connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2)
+    try:
+        yield connection
+    finally:
+        connection.close()
 
 
 def card_identity(content: str | None) -> tuple[str, str]:
@@ -4610,7 +4630,7 @@ def voice_chat(home: pathlib.Path, session_id: str) -> str | None:
     if not session_id or not database.exists():
         return None
     try:
-        with sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2) as connection:
+        with read_only(database) as connection:
             rows = connection.execute(
                 "select role, content from messages where session_id=? and role in ('user', 'assistant') "
                 "and tool_calls is null and trim(coalesce(content, ''))!='' order by timestamp desc, id desc limit 60",
@@ -5931,7 +5951,7 @@ def tidings_chat(home: pathlib.Path, since: float, room: int = 0) -> str:
     if not database.exists():
         return ""
     try:
-        with sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2) as connection:
+        with read_only(database) as connection:
             rows = connection.execute(
                 """select m.role, m.content, m.timestamp from messages m join sessions s on s.id = m.session_id
                    where s.title = 'Bot Chat' and m.role in ('user', 'assistant') and m.tool_calls is null
@@ -7168,7 +7188,7 @@ def recap_chat(home: pathlib.Path, session_id: str) -> tuple[str, str, int]:
     if not database.exists():
         return "", "", 0
     try:
-        with sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2) as connection:
+        with read_only(database) as connection:
             rows = connection.execute(
                 """select id, role, content, timestamp from messages
                    where session_id = ? and role in ('user', 'assistant') and tool_calls is null
@@ -7569,7 +7589,7 @@ def session_title(home: pathlib.Path, session_id: str) -> str | None:
     if not database.exists():
         return None
     try:
-        with sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2) as connection:
+        with read_only(database) as connection:
             row = connection.execute("select title from sessions where id=?", (session_id,)).fetchone()
     except sqlite3.Error:
         return None
