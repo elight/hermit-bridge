@@ -8747,12 +8747,21 @@ def ensure_mux(docker: str) -> None:
             browser_mux = None
 
 
-def bot_browser_answers() -> bool:
-    """Chrome itself answering, not just its port open: a hung Chromium kept the port and answered nothing."""
+CHROME_ANSWERS = ("import json, urllib.request; print(json.loads(urllib.request.urlopen("
+                  f"'http://127.0.0.1:{BOT_BROWSER_PORT}/json/version', timeout=8).read()).get('Browser', ''))")
+
+
+def bot_browser_answers(docker: str) -> bool:
+    """Chrome itself answering, not just its port open: a hung Chromium kept the port and answered nothing. Asked
+    inside the sandbox. Asked through the bridge's own forward, it never answered: the loop that would have accepted
+    the connection was the one waiting for it, so a healthy Chrome was restarted every 70 seconds."""
     try:
-        return bool((browser_json("/json/version") or {}).get("Browser"))
-    except BrowserError:
+        done = subprocess.run([docker, "exec", BOT_BROWSER_CONTAINER, "sh", "-c",
+                               f"exec $(command -v python3 || echo /lsiopy/bin/python3) -c {shlex.quote(CHROME_ANSWERS)}"],
+                              capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired:
         return False
+    return done.returncode == 0 and bool(done.stdout.strip())
 
 
 def close_browser_prompt(tab: str) -> None:
@@ -8853,7 +8862,7 @@ def bot_browser_loop() -> None:
                 ensure_mux(docker)
                 if listener is not None:
                     # Open but not answering, twice running: a hung browser, started again.
-                    silent = 0 if bot_browser_answers() else silent + 1
+                    silent = 0 if bot_browser_answers(docker) else silent + 1
                     if silent >= 2:
                         print("bot browser: Chromium stopped answering; starting it again", flush=True)
                         subprocess.run([docker, "exec", BOT_BROWSER_CONTAINER, "pkill", "-f", "user-data-dir=/config/bot-browser"],
