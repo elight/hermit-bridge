@@ -15,6 +15,7 @@ import fcntl
 import glob
 import hashlib
 import hmac
+import html
 import http.client
 import io
 import ipaddress
@@ -5700,7 +5701,7 @@ TIDINGS_RUN_SECONDS = 300
 TIDINGS_RETRY_SECONDS = 10
 # Raise this whenever TIDINGS_ASK or TIDINGS_SOUL changes, so a rating can be traced to the words that
 # produced its card.
-TIDINGS_PROMPT = 7
+TIDINGS_PROMPT = 8
 # Ratings and what each run read, kept on this Mac to judge and improve the prompt. Never sent anywhere.
 TIDINGS_EVALS = STATE / "tidings-evals.jsonl"
 TIDINGS_RUNS = STATE / "tidings-runs"
@@ -5746,7 +5747,8 @@ Answer with a JSON list only, at most {limit} cards, each an object with:
 - "link": a web address, only one that appears in the material{web}
 - "about": the ids in square brackets of the Calendar or Reminders lines the card is about, if any
 - "place": optional, the street address or named place the card is about, as it appears in the material
-{action}{guide}{lessons}
+- "urgent": optional, true only when it needs the owner today or is overdue; two cards at most
+{action}{visual}{image}{guide}{lessons}
 Today is {today}.
 
 Open cards: {open}
@@ -5765,6 +5767,26 @@ def tidings_home() -> pathlib.Path:
 
 TIDINGS_ACTION = """- "action": optional, {"label": under 24 characters, "bot": a bot's name from the brackets, "message": what to
   ask that bot to do, written as the owner would say it}
+"""
+TIDINGS_VISUAL = """- "visual": optional, one small picture of the card, only when the material gives every fact it needs. Never
+  estimate a number, time or date to fill one. The body still says it all in words. Times "HH:MM" (24-hour),
+  dates "YYYY-MM-DD", labels a few plain words. One of:
+  {"type": "timeline", "day": "Thu 12/3", "blocks": [{"label", "start", "end"}, ...]} for a clash on one day,
+    2 or 3 blocks, the first the one already set
+  {"type": "date", "date", "end"?, "days"?: ["wed", "sat"], "time"?: "6-8 PM", "label"} for a day to remember
+  {"type": "change", "label", "from", "to", "unit"?, "scale"?: a number, "tone": "better"|"worse"|"neutral"}
+    for a number or version that moved
+  {"type": "choice", "options": [{"label", "value"}, ...]} for 2 or 3 options on offer
+  {"type": "queue", "items": [{"label", "state": "late"|"waiting"|"risky"|"done", "age"?}, ...]} for up to 4
+    waiting things
+  {"type": "place", "minutes"?: travel minutes from the material, "by"?: "car"|"walk"|"transit"} for the
+    card's place
+  {"type": "people", "people": [{"name", "note"?}, ...], "date"?} for 1 to 3 people
+  Any of them can add "note": one short line.
+"""
+TIDINGS_IMAGE = """- "image": optional, what a faded photo behind the card would show, for a trip, a place the owner is going
+  to, or a person: {"of": "link"} for the card's own link, {"of": "place"} for its place, or
+  {"of": "person", "person": their full name as written in the material}. Never a web address.
 """
 TIDINGS_GUIDE = """
 The owner's own words on what they want from this feed, which outrank the advice above:
@@ -5843,6 +5865,8 @@ def tidings_state() -> dict:
             else list(TIDINGS_KINDS),
             "asks": saved.get("asks") is not False, "thumbs": saved.get("thumbs") is not False,
             "learns": saved.get("learns") is not False,
+            # Card pictures (shapes) and background photos, and each place a photo can come from. On unless off.
+            **{name: saved.get(name) is not False for name in ("pictures", "photos", *PHOTO_SOURCES)},
             # The owner's words now live in the watch guide, with the lines bots added and the owner accepted.
             "guide": watch_guide_state()["owner"],
             "hours": tidings_hours(saved.get("hours")) or list(TIDINGS_HOURS),
@@ -5880,10 +5904,12 @@ def tidings_view(state: dict | None = None) -> dict:
             "ran": state["ran"], "problem": state["problem"],
             "kinds": state["kinds"], "asks": state["asks"], "thumbs": state["thumbs"], "guide": state["guide"],
             "learns": state["learns"],
+            **{name: state[name] for name in ("pictures", "photos", *PHOTO_SOURCES)},
             "hours": state["hours"], "limit": state["limit"], "days": state["days"], "keep": state["keep"],
             "chat": state["chat"] if state["chat"] in known else None, "lead": state["lead"],
             "prep": state["prep"], "prepMinutes": state["prepMinutes"], "live": state["live"],
-            "cards": [card for card in state["cards"] if card.get("id") not in state["closed"]] if state["on"] else []}
+            "cards": [shown_tiding(card, state) for card in state["cards"] if card.get("id") not in state["closed"]]
+            if state["on"] else []}
 
 
 def hermes_env() -> dict:
@@ -5935,7 +5961,7 @@ def ensure_tidings(run=subprocess.run) -> None:
 def change_tidings(fields: dict) -> dict:
     with tidings_lock:
         state = tidings_state()
-        for name in ("on", "web", "asks", "thumbs", "learns", "prep", "live"):
+        for name in ("on", "web", "asks", "thumbs", "learns", "prep", "live", "pictures", "photos", *PHOTO_SOURCES):
             if isinstance(fields.get(name), bool):
                 state[name] = fields[name]
         if fields.get("prepMinutes") in PREP_MINUTES:
@@ -6218,12 +6244,298 @@ def tidings_cards(text: str, bots: list[str], allow_new_links: bool, material: s
                 about.setdefault(found_open["kind"], found_open)
         if about:
             card["open"] = list(about.values())
+        if entry.get("urgent") is True and sum(1 for c in cards if c.get("urgent")) < 2:
+            card["urgent"] = True
+        if (visual := tiding_visual(entry.get("visual"), card)):
+            card["visual"] = visual
+        if (image := tiding_image(entry.get("image"), card)):
+            card["image"] = image
         action = entry.get("action")
         if isinstance(action, dict) and action.get("bot") in bots and str(action.get("message") or "").strip():
             card["action"] = {"label": clipped(str(action.get("label") or "Ask").strip(), 30), "bot": action["bot"],
                               "message": clipped(str(action["message"]).strip(), 600)}
         cards.append(card)
-    return cards[:limit]
+    return few_photos(cards[:limit])
+
+
+# ---- Card pictures: a small shape drawn from facts the writer gives, and a faded photo behind the card.
+# The writer only names what a photo is of. The Mac fetches link and Google contact photos and keeps a small
+# copy; the phone makes Maps and Contacts ones itself. Every source has its own switch, kept here too.
+
+PHOTO_SOURCES = ("photoLinks", "photoMaps", "photoGoogle", "photoContacts")
+TIDING_IMAGES = STATE / "tidings-images"
+TIDING_IMAGE_WIDTH = 600
+TIDING_PAGE_BYTES = 600_000
+TIDING_PHOTO_BYTES = 4_000_000
+VISUAL_TYPES = ("timeline", "date", "change", "choice", "queue", "place", "people")
+CLOCK = re.compile(r"^([01]?\d|2[0-3]):[0-5]\d$")
+DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+def visual_text(value, limit: int = 40) -> str:
+    return clipped(" ".join(value.split()), limit) if isinstance(value, str) else ""
+
+
+def tiding_visual(raw, card: dict) -> dict | None:
+    """The writer's picture, with only the listed keys, or None. A bad one is dropped, never the card."""
+    if not isinstance(raw, dict) or raw.get("type") not in VISUAL_TYPES:
+        return None
+    kind, visual = raw["type"], {"type": raw["type"]}
+    if (note := visual_text(raw.get("note"), 60)):
+        visual["note"] = note
+    listed = lambda name, most: [x for x in raw.get(name) or [] if isinstance(x, dict)][:most] \
+        if isinstance(raw.get(name), list) else []
+    if kind == "timeline":
+        blocks = [{"label": visual_text(b.get("label")), "start": b["start"], "end": b["end"]}
+                  for b in listed("blocks", 3)
+                  if CLOCK.match(str(b.get("start") or "")) and CLOCK.match(str(b.get("end") or ""))
+                  and visual_text(b.get("label")) and str(b["start"]).zfill(5) < str(b["end"]).zfill(5)]
+        if len(blocks) < 2:
+            return None
+        visual |= {"blocks": blocks, "day": visual_text(raw.get("day"), 20)}
+    elif kind == "date":
+        if not DAY.match(str(raw.get("date") or "")):
+            return None
+        visual |= {"date": raw["date"], "label": visual_text(raw.get("label"))}
+        if DAY.match(str(raw.get("end") or "")) and raw["end"] >= raw["date"]:
+            visual["end"] = raw["end"]
+        days = [d for d in raw.get("days") or [] if d in WEEKDAYS] if isinstance(raw.get("days"), list) else []
+        if days:
+            visual["days"] = days
+        if (when := visual_text(raw.get("time"), 20)):
+            visual["time"] = when
+    elif kind == "change":
+        before, after = visual_text(raw.get("from"), 16), visual_text(raw.get("to"), 16)
+        if not before or not after or before == after:
+            return None
+        visual |= {"label": visual_text(raw.get("label")), "from": before, "to": after,
+                   "tone": raw.get("tone") if raw.get("tone") in ("better", "worse") else "neutral"}
+        if (unit := visual_text(raw.get("unit"), 8)):
+            visual["unit"] = unit
+        if isinstance(raw.get("scale"), (int, float)) and not isinstance(raw.get("scale"), bool) and 0 < raw["scale"] <= 1000:
+            visual["scale"] = raw["scale"]
+    elif kind == "choice":
+        options = [{"label": visual_text(o.get("label"), 24), "value": visual_text(o.get("value"), 24)}
+                   for o in listed("options", 3) if visual_text(o.get("label"), 24)]
+        if len(options) < 2:
+            return None
+        visual["options"] = options
+    elif kind == "queue":
+        items = [{"label": visual_text(i.get("label")),
+                  "state": i.get("state") if i.get("state") in ("late", "waiting", "risky", "done") else "waiting",
+                  **({"age": visual_text(i.get("age"), 20)} if visual_text(i.get("age"), 20) else {})}
+                 for i in listed("items", 4) if visual_text(i.get("label"))]
+        if not items:
+            return None
+        visual["items"] = items
+    elif kind == "place":
+        if not card.get("place"):
+            return None
+        if isinstance(raw.get("minutes"), int) and not isinstance(raw.get("minutes"), bool) and 0 < raw["minutes"] < 1000:
+            visual["minutes"] = raw["minutes"]
+        if raw.get("by") in ("car", "walk", "transit"):
+            visual["by"] = raw["by"]
+    elif kind == "people":
+        people = [{"name": visual_text(p.get("name")), **({"note": visual_text(p.get("note"))} if visual_text(p.get("note")) else {})}
+                  for p in listed("people", 3) if visual_text(p.get("name"))]
+        if not people:
+            return None
+        visual["people"] = people
+        if DAY.match(str(raw.get("date") or "")):
+            visual["date"] = raw["date"]
+    return visual
+
+
+def tiding_image(raw, card: dict) -> dict | None:
+    """What the photo behind a card is of. For trips, places and people only: a to-do, follow-up or heads-up
+    stays plain unless it's about a person or a place the owner is going to."""
+    if not isinstance(raw, dict) or raw.get("of") not in ("link", "place", "person"):
+        return None
+    if raw["of"] == "person":
+        person = visual_text(raw.get("person"), 60)
+        return {"of": "person", "person": person} if person else None
+    if raw["of"] == "link" and (not card.get("link") or card["kind"] != "trip"):
+        raw = {"of": "place"}
+    if raw["of"] == "place" and not card.get("place"):
+        return None
+    return {"of": raw["of"]}
+
+
+def few_photos(cards: list[dict]) -> list[dict]:
+    """At most one card in four keeps its photo, so the feed stays quiet. Places keep theirs first, then people,
+    then trips' links."""
+    allowed = max(1, len(cards) // 4)
+    order = {"place": 0, "person": 1, "link": 2}
+    with_photo = sorted((c for c in cards if c.get("image")), key=lambda c: order[c["image"]["of"]])
+    for card in with_photo[allowed:]:
+        card.pop("image")
+    return cards
+
+
+def tiding_image_file(name: str) -> pathlib.Path | None:
+    path = TIDING_IMAGES / name
+    return path if re.fullmatch(r"[0-9a-f]{20}\.jpg", name) and path.is_file() else None
+
+
+def public_url(url: str) -> bool:
+    """Only an https address on the open internet: never this Mac, the tailnet or the home network."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        return False
+    try:
+        addresses = {info[4][0] for info in socket.getaddrinfo(parsed.hostname, 443)}
+    except OSError:
+        return False
+    return bool(addresses) and all(ipaddress.ip_address(a.split("%")[0]).is_global for a in addresses)
+
+
+def fetch_small(url: str, most: int) -> tuple[bytes, str] | None:
+    """Up to `most` bytes of a public page or picture, and its type, or None."""
+    if not public_url(url):
+        return None
+    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Hermit)", "Accept": "*/*"})
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            if not public_url(response.geturl()):
+                return None
+            return response.read(most + 1)[:most], response.headers.get_content_type()
+    except (OSError, ValueError, urllib.error.URLError):
+        return None
+
+
+OG_IMAGE = re.compile(r"<meta[^>]+(?:property|name)=[\"'](?:og:image(?::secure_url)?|twitter:image)[\"'][^>]*>", re.I)
+
+
+def page_photo(link: str) -> str | None:
+    """The photo a page offers for sharing, as an absolute https address."""
+    page = fetch_small(link, TIDING_PAGE_BYTES)
+    if not page or "html" not in page[1]:
+        return None
+    for tag in OG_IMAGE.findall(page[0].decode("utf-8", "replace")):
+        found = re.search(r"content=[\"']([^\"']+)[\"']", tag, re.I)
+        if found:
+            address = urllib.parse.urljoin(link, html.unescape(found.group(1).strip()))
+            if address.startswith("https://"):
+                return address
+    return None
+
+
+def keep_photo(address: str, key: str) -> str | None:
+    """A small JPEG copy of a picture, by name in the images folder, made once."""
+    name = hashlib.sha256(key.encode()).hexdigest()[:20] + ".jpg"
+    if (TIDING_IMAGES / name).is_file():
+        return name
+    got = fetch_small(address, TIDING_PHOTO_BYTES)
+    if not got or not got[1].startswith("image/") or len(got[0]) >= TIDING_PHOTO_BYTES:
+        return None
+    TIDING_IMAGES.mkdir(mode=0o700, parents=True, exist_ok=True)
+    handle, raw = tempfile.mkstemp(dir=TIDING_IMAGES, suffix=".in")
+    with os.fdopen(handle, "wb") as file:
+        file.write(got[0])
+    try:
+        done = subprocess.run(["/usr/bin/sips", "-s", "format", "jpeg", "-s", "formatOptions", "70",
+                               "-Z", str(TIDING_IMAGE_WIDTH), raw, "--out", str(TIDING_IMAGES / name)],
+                              capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        pathlib.Path(raw).unlink(missing_ok=True)
+    return name if done.returncode == 0 and (TIDING_IMAGES / name).is_file() else None
+
+
+def contacts_in(found) -> list[dict]:
+    """The contacts in gog's answer, whichever list it puts them in."""
+    if isinstance(found, list):
+        return [c for c in found if isinstance(c, dict)]
+    if isinstance(found, dict):
+        for key in ("contacts", "results", "people", "connections"):
+            if isinstance(found.get(key), list):
+                return contacts_in(found[key])
+    return []
+
+
+def contact_photo(contact) -> str | None:
+    """A contact's own photo (People API "photos"), not Google's drawn initial (marked "default")."""
+    if isinstance(contact, dict):
+        for key, value in contact.items():
+            if "photo" in key.lower():
+                for photo in value if isinstance(value, list) else [value]:
+                    if isinstance(photo, dict) and str(photo.get("url") or "").startswith("https://") \
+                            and not photo.get("default"):
+                        return photo["url"]
+                    if isinstance(photo, str) and photo.startswith("https://"):
+                        return photo
+            elif isinstance(value, (dict, list)) and (found := contact_photo(value)):
+                return found
+    elif isinstance(contact, list):
+        for item in contact:
+            if (found := contact_photo(item)):
+                return found
+    return None
+
+
+def google_photo(person: str) -> str | None:
+    """The person's photo in the owner's Google Contacts, from the first account that has one."""
+    try:
+        accounts = calendar_accounts()
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+        return None
+    for account in accounts:
+        try:
+            done = run_gog(["contacts", "search", person, "--account", account], timeout=30)
+            found = json.loads(done.stdout) if done.returncode == 0 else {}
+        except (ValueError, OSError, subprocess.SubprocessError):
+            continue
+        for contact in contacts_in(found):
+            names = " ".join(str(found_in(contact, key) or "") for key in ("displayName", "name", "names")).lower()
+            photo = contact_photo(contact)
+            if person.lower() in names and photo:
+                return photo
+    return None
+
+
+def fill_photos(cards: list[dict], state: dict) -> None:
+    """Finds each card's photo where the switches allow, and says where it came from. A link photo that can't
+    be had falls back to the card's place; a person with no Google photo is left to the phone's Contacts."""
+    for card in cards:
+        image = card.get("image")
+        if not image:
+            continue
+        if image["of"] == "link":
+            address = page_photo(card["link"]) if state["photoLinks"] else None
+            name = keep_photo(address, "link " + address) if address else None
+            if name:
+                image.update(src=name, **{"from": "link"})
+                continue
+            if not card.get("place"):
+                card.pop("image")
+                continue
+            image["of"] = "place"
+        if image["of"] == "place":
+            image["from"] = "maps"
+        elif image["of"] == "person":
+            address = google_photo(image["person"]) if state["photoGoogle"] else None
+            name = keep_photo(address, "person " + image["person"].lower()) if address else None
+            image.update(**({"src": name, "from": "google-contact"} if name else {"from": "contact"}))
+
+
+SOURCE_OF = {"link": "photoLinks", "maps": "photoMaps", "google-contact": "photoGoogle", "contact": "photoContacts"}
+
+
+def shown_tiding(card: dict, state: dict) -> dict:
+    """A card as the phone gets it: no picture or photo the owner has switched off since it was written."""
+    shown = dict(card)
+    if not state["pictures"]:
+        shown.pop("visual", None)
+    image = shown.get("image")
+    if image and (not state["photos"] or not state.get(SOURCE_OF.get(image.get("from"), ""), False)):
+        # A Google photo switched off still leaves the phone's Contacts, if that's on.
+        if image.get("from") == "google-contact" and state["photos"] and state["photoContacts"]:
+            shown["image"] = {key: value for key, value in image.items() if key != "src"} | {"from": "contact"}
+        else:
+            shown.pop("image")
+    return shown
 
 
 def tidings_command(state: dict, query: pathlib.Path) -> list[str]:
@@ -6242,6 +6554,9 @@ def tidings_question(asked: dict) -> str:
         limit=asked["limit"], today=asked["today"],
         kinds=", ".join(f"{kind} ({TIDINGS_KINDS[kind]})" for kind in asked["kinds"]),
         action=TIDINGS_ACTION if asked["bots"] else "",
+        # Runs saved before pictures were asked for have neither key, and are asked again as they were.
+        visual=TIDINGS_VISUAL if asked.get("pictures") else "",
+        image=TIDINGS_IMAGE if asked.get("photos") else "",
         guide=TIDINGS_GUIDE.format(guide=asked["guide"]) if asked["guide"] else "",
         lessons=TIDINGS_LEARNED.format(lessons=asked["lessons"]) if asked["lessons"] else "",
         web=", or one you found by searching" if asked["web"] else "",
@@ -6266,6 +6581,7 @@ def run_tidings(run=subprocess.run) -> None:
         # Everything the question is made from, kept with the run so a new wording can be tried on it later.
         asked = {"today": time.strftime("%A %B %d, %Y"), "web": state["web"], "bots": bots,
                  "kinds": state["kinds"], "limit": state["limit"], "guide": watch_guide_text(),
+                 "pictures": state["pictures"], "photos": state["photos"] and any(state[name] for name in PHOTO_SOURCES),
                  "lessons": tidings_lessons() if state["learns"] and state["thumbs"] else "",
                  "open": [{"key": card.get("key"), "title": card.get("title")} for card in open_cards],
                  "closed": closed, "material": material}
@@ -6290,6 +6606,14 @@ def run_tidings(run=subprocess.run) -> None:
             else:
                 answer = done.stdout
                 cards = tidings_cards(answer, bots, state["web"], material, opens, state["kinds"], state["limit"])
+                if not state["pictures"]:
+                    for card in cards:
+                        card.pop("visual", None)
+                if state["photos"]:
+                    fill_photos(cards, state)
+                else:
+                    for card in cards:
+                        card.pop("image", None)
                 for card in cards:
                     card["run"] = run_id
         except (OSError, subprocess.SubprocessError) as error:
@@ -9211,6 +9535,20 @@ class Handler(BaseHTTPRequestHandler):
             if not authorized(header):
                 return self.json(401, {"error": "unauthorized"})
             return self.json(200, tidings_view())
+        if url.path.startswith("/tidings/images/"):
+            if not authorized(header):
+                return self.json(401, {"error": "unauthorized"})
+            path = tiding_image_file(url.path.rsplit("/", 1)[1])
+            if not path:
+                return self.json(404, {"error": "not found"})
+            data = path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "private, max-age=604800")
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if url.path == "/subject":
             if not authorized(header):
                 return self.json(401, {"error": "unauthorized"})
