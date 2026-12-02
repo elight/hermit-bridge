@@ -11,6 +11,7 @@ import re
 import sqlite3
 from datetime import datetime
 import socket
+import time
 from urllib.parse import urlsplit
 
 # Bot Chat turns drop per-request instructions, so the app ends its messages with this
@@ -51,9 +52,15 @@ PHONE_GUIDE = (
     "with handles for replying, instead of pasting them into your reply. Messages on the Mac gives you phone "
     "numbers and emails, not names: look them up with hermit_contacts before you show or describe a "
     "conversation, put the person's name in thread.with, and use it to find someone's number before you draft "
-    "a text to them by name. When a page in the bot browser needs a password, a code or anything secret you "
-    "don't have, never ask for it in the chat, even if the user offers: try browser_vault, then call "
-    "hermit_browser_help with the page's address, which shows the user a card that types straight into the page."
+    "a text to them by name."
+)
+
+# Only for a bot whose browser is the bot browser, while it's on: the help card reads that browser's tab, so a
+# bot on a Chrome of its own was handed a card for some other page.
+BROWSER_GUIDE = (
+    " When a page in the bot browser needs a password, a code or anything secret you don't have, never ask for "
+    "it in the chat, even if the user offers: try browser_vault, then call hermit_browser_help with the page's "
+    "address, which shows the user a card that types straight into the page."
 )
 
 # A call adds a second marker. The live voice agent speaks for the bot, so it needs one short line.
@@ -1501,7 +1508,8 @@ def on_pre_llm_call(user_message=None, session_id=None, conversation_history=Non
         # Tells the bridge to watch this turn, so an approval can reach the phone even if the app closes.
         _emit(type="app_turn", session=session_id)
         on_call = user_message.rstrip(" \n").endswith(APP_MARKER * 2)
-        return {"context": PHONE_GUIDE + kinds_guide() + (VOICE_GUIDE if on_call else "")}
+        return {"context": PHONE_GUIDE + (BROWSER_GUIDE if on_bot_browser() else "") + kinds_guide()
+                + (VOICE_GUIDE if on_call else "")}
     return None
 
 
@@ -1843,8 +1851,12 @@ PAGE_NEEDS = """(() => {
     if (['text', 'email', 'tel', 'number', 'search', ''].includes(e.type) && !e.value) return 'text';
     return '';
   };
-  const fields = [...document.querySelectorAll('input')].filter(shown).map(e => ({kind: kind(e), label: label(e)}))
-    .filter(f => f.kind);
+  // The field itself, so what's entered goes in exactly there: by id, else by name when only one has it.
+  const selector = e => e.id ? '#' + CSS.escape(e.id)
+    : e.name && document.querySelectorAll('input[name="' + CSS.escape(e.name) + '"]').length === 1
+      ? 'input[name="' + CSS.escape(e.name) + '"]' : '';
+  const fields = [...document.querySelectorAll('input')].filter(shown)
+    .map(e => ({kind: kind(e), label: label(e), selector: selector(e)})).filter(f => f.kind);
   const frames = [...document.querySelectorAll('iframe')].map(f => f.src || '');
   const captcha = frames.some(src => /recaptcha|hcaptcha|challenges\.cloudflare|turnstile|arkoselabs|funcaptcha/i.test(src))
     || !!document.querySelector('.g-recaptcha, .h-captcha, .cf-turnstile, [data-sitekey]');
@@ -1856,6 +1868,33 @@ def _bot_browser() -> str:
     return os.getenv("HERMIT_BOT_BROWSER_CDP") or "http://127.0.0.1:9230"
 
 
+def on_bot_browser(home: Path | None = None) -> bool:
+    """Whether this bot browses with the bot browser (its browser.cdp_url is the bot browser's port) while the
+    owner has it on. Other bots have their own Chrome, which the owner can't see or type into from Hermit."""
+    if _integrations().get("botBrowser") is not True:
+        return False
+    try:
+        text = ((home or _bot_home()) / "config.yaml").read_text()
+    except OSError:
+        return False
+    try:
+        import yaml
+        config = yaml.safe_load(text) or {}
+        browser = config.get("browser") if isinstance(config, dict) else None
+        address = str((browser or {}).get("cdp_url") or "")
+    except ImportError:
+        # Hermes has PyYAML; a bare Python doesn't. browser.cdp_url, read plainly.
+        found = re.search(r"^browser:\s*\n(?:[ \t]+.*\n)*?[ \t]+cdp_url:[ \t]*['\"]?([^'\"\s]+)", text, re.M)
+        address = found.group(1) if found else ""
+    except Exception:
+        return False
+    address = address.rstrip("/")
+    wanted = urlsplit(_bot_browser())
+    found = urlsplit(address)
+    local = ("127.0.0.1", "localhost")
+    return bool(address) and found.port == wanted.port and (found.hostname in local) == (wanted.hostname in local)
+
+
 def _page_needs(url: str) -> tuple[str, dict]:
     """The page's origin and what it asks for, read from the bot browser's tab at `url` (or the newest tab on
     the same site)."""
@@ -1863,16 +1902,27 @@ def _page_needs(url: str) -> tuple[str, dict]:
     with urllib.request.urlopen(_bot_browser() + "/json/list", timeout=5) as response:
         tabs = [t for t in json.loads(response.read()) if t.get("type") == "page"]
     origin = lambda address: "{0.scheme}://{0.netloc}".format(urlsplit(address or "")).lower()
-    tab = next((t for t in tabs if t.get("url") == url), None) \
-        or next((t for t in tabs if origin(t.get("url")) == origin(url)), None)
+    exact = [t for t in tabs if t.get("url") == url]
+    same_site = [t for t in tabs if origin(t.get("url")) == origin(url)]
+    # The page's own tab. Only when exactly one tab is on its site does that stand in, as after a redirect
+    # within the site; with several, an old tab or another bot's could be named, so the bot is asked.
+    tab = exact[0] if exact else same_site[0] if len(same_site) == 1 else None
+    if tab is None and same_site:
+        raise ValueError("Several tabs are open on that site. Call again with the exact address of yours")
     if tab is None:
         raise ValueError("That page isn't open in the bot browser")
     from websockets.sync.client import connect
     with connect(tab["webSocketDebuggerUrl"], open_timeout=10, max_size=4 * 1024 * 1024, proxy=None) as socket_:
         socket_.send(json.dumps({"id": 1, "method": "Runtime.evaluate",
                                  "params": {"expression": PAGE_NEEDS, "returnByValue": True}}))
+        deadline = time.monotonic() + 4
         while True:
-            message = json.loads(socket_.recv(timeout=10))
+            try:
+                message = json.loads(socket_.recv(timeout=max(0.1, deadline - time.monotonic())))
+            except TimeoutError:
+                # A page holding a dialog (an alert, a "leave this page?") runs no script until it's answered,
+                # so reading it hangs. It needs the owner: the card says so instead of the bot timing out.
+                return origin(tab.get("url")), {"blocked": True, "tab": tab.get("id"), "title": tab.get("title")}
             if message.get("id") == 1:
                 needs = message.get("result", {}).get("result", {}).get("value") or {}
                 return origin(tab.get("url")), {**needs, "tab": tab.get("id")}
@@ -1893,6 +1943,10 @@ def _browser_help_card(site: str, needs: dict, why: str | None) -> dict:
     fields = needs.get("fields") or []
     first = lambda kind: next((f for f in fields if f.get("kind") == kind), None)
     card = {"app": "Browser", "subtitle": why} if why else {"app": "Browser"}
+    if needs.get("blocked"):
+        return {**card, "title": f"{host} is waiting on a prompt",
+                "body": "Something on the page is asking a question. Open the page and answer it, or tap Unstick.",
+                "browser": {"site": site, "takeover": True}}
     if needs.get("captcha"):
         return {**card, "title": f"{host} wants to check you're a person",
                 "browser": {"site": site, "takeover": True}}
@@ -1907,13 +1961,24 @@ def _browser_help_card(site: str, needs: dict, why: str | None) -> dict:
             entry = {"site": site, "enter": True}
             if secret:
                 entry["secret"] = True
-            if field.get("label"):
-                entry["label"] = field["label"]
+            label = field.get("label") or ""
+            # A code split over boxes labels each one "Digit 1"...; the card asks for the code.
+            if kind == "code" and sum(1 for f in fields if f.get("kind") == "code") > 1:
+                label = "Code"
+            if label:
+                entry["label"] = label
+            if field.get("selector") and kind != "code":
+                # Typed into that very field: "Name" once went into the phone number box beside it.
+                entry["field"] = field["selector"]
             return {**card, "title": f"{title} {host}", "browser": entry}
     return {**card, "title": f"Have a look at {host}", "browser": {"site": site, "takeover": True}}
 
 
 def handle_browser_help(args, **_kwargs):
+    if not on_bot_browser():
+        return json.dumps({"error": "You aren't on the user's bot browser (or it's switched off in the Hermit app), so "
+                                    "a card can't reach your page. Tell the user plainly what the page needs and that "
+                                    "you're stopped; don't ask for a password or code in the chat."})
     try:
         url = _text((args or {}).get("url"))
         if not url or not url.lower().startswith(("https://", "http://localhost", "http://127.0.0.1")):

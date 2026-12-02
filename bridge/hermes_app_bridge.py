@@ -3553,7 +3553,8 @@ def card_need(content: str | None) -> dict | None:
     actions = [a for a in card.get("actions") or [] if a.get("message")]
     if isinstance(card.get("browser"), dict):
         # Something to type into the bot browser waits like a question until it's entered.
-        return {"kind": "card", "title": str(card.get("title") or "")[:120], "answers": [BROWSER_ENTERED, BROWSER_DONE]}
+        # The browser notice settles it, but only the newest browser card before the notice (session_counts).
+        return {"kind": "card", "title": str(card.get("title") or "")[:120], "answers": []}
     if not actions:
         return None
     if str(card.get("app") or "").lower() in ("mail", "email", "gmail"):
@@ -3571,7 +3572,35 @@ def card_need(content: str | None) -> dict | None:
 
 # What the app sends after a card is used elsewhere, such as a mail sent from its card.
 BROWSER_ENTERED, BROWSER_DONE = "Entered it in the browser", "Done in the browser"
+# Tools whose result is a card in the chat: the bots' own cards, and the card a bot on the bot browser sends to
+# ask the owner for a password, a code or a hand. Both are stored as {"card": ...}; reading only the first left
+# a bot waiting on the owner without a word in Waiting on You.
+CARD_TOOLS = ("hermes_card", "hermit_browser_help")
+
 CARD_RESULTS = ("Sent the email", "Sent the message", "Sent the invitation", BROWSER_ENTERED, BROWSER_DONE)
+
+
+def card_result_kinds(card: dict) -> tuple[str, ...]:
+    """Which of CARD_RESULTS acting from this card would send, or none for a card nothing is sent from: a Mail
+    draft (a mail card whose buttons reply), a Messages text, a Calendar invitation, a browser entry."""
+    app = str(card.get("app") or "").strip().lower()
+    if app in ("mail", "email", "gmail") and any(isinstance(a, dict) and a.get("message") for a in card.get("actions") or []):
+        return ("Sent the email",)
+    if isinstance(card.get("message"), dict):
+        return ("Sent the message",)
+    if isinstance(card.get("event"), dict):
+        return ("Sent the invitation",)
+    if isinstance(card.get("browser"), dict):
+        return (BROWSER_ENTERED, BROWSER_DONE)
+    return ()
+
+
+def stored_card(content: str | None) -> dict:
+    try:
+        card = json.loads(content or "").get("card")
+    except (ValueError, AttributeError):
+        return {}
+    return card if isinstance(card, dict) else {}
 
 
 def reply_text(content: str | None) -> str:
@@ -3605,18 +3634,33 @@ def session_counts(home: pathlib.Path, session_id: str, read_at: float,
         return 0, []
     closed = closed or set()
     cards, said = [], set()
+    # Sends from a card's own button the app reported after it, by kind, not yet matched to their card.
+    sent = {notice: 0 for notice in CARD_RESULTS}
     replies_since, now = 0, time.time()
     for row_id, role, tool, content, stamp in rows:  # newest first, so `said` holds what came after
         if role == "user":
-            said.add(reply_text(content))
+            text = reply_text(content)
+            said.add(text)
+            if text in sent:
+                sent[text] += 1
         elif role == "assistant" and not tool and str(content or "").strip():
             replies_since += 1
-        elif tool == "hermes_card" and (need := card_need(content)):
-            answers = set(need.pop("answers")) | set(CARD_RESULTS)
+        elif tool in CARD_TOOLS:
+            # The app closes the card it sent from. Without that, a send settles the newest card of its kind
+            # before it, and only that one: it once settled every card waiting, a whole morning's brief.
+            settled_by_send = False
+            for notice in card_result_kinds(stored_card(content)):
+                if sent[notice]:
+                    sent[notice] -= 1
+                    settled_by_send = True
+                    break
+            if not (need := card_need(content)):
+                continue
+            answers = set(need.pop("answers"))
             # From the turn that just ended: nothing said by you since, at most its own reply after it,
             # and recent. An older card still waits in the inbox, but it isn't this reply's question.
             fresh = not said and replies_since <= 1 and now - float(stamp or 0) <= FRESH_CARD_SECONDS
-            settled = str(row_id) in closed or bool(answers & said)
+            settled = str(row_id) in closed or bool(answers & said) or settled_by_send
             cards.append((str(row_id), card_identity(content), need, fresh, settled))
     # When a chat is compacted, Hermes writes its history again: a card's copy gets a new time while your
     # answer keeps its own, so the copy looks unanswered. A copy is as settled as the first one written.
@@ -3661,7 +3705,7 @@ def recent_cards(since: float):
         try:
             with read_only(database) as connection:
                 rows = connection.execute(
-                    "select id, session_id, content, timestamp from messages where tool_name='hermes_card' "
+                    "select id, session_id, content, timestamp from messages where tool_name in ('hermes_card', 'hermit_browser_help') "
                     "and timestamp>? order by timestamp desc limit 3000", (since,)).fetchall()
         except sqlite3.Error:
             continue
@@ -8093,7 +8137,7 @@ class BrowserError(Exception):
 # into it is true or false, for whether it's a password. A focused field that fits wins; then a password box,
 # or for anything else a box made for a one-time code, then any empty text box. Answers what it found, or "".
 FIND_FIELD = """(() => {
-  const secret = %s, username = %s;
+  const secret = %s, username = %s, wanted = (%s || '').toLowerCase();
   const shown = e => e && !e.disabled && !e.readOnly && e.type !== 'hidden' && e.getClientRects().length > 0;
   const fits = e => e && e.tagName === 'INPUT' && shown(e) && (e.type === 'password') === secret;
   const all = selector => [...document.querySelectorAll(selector)].filter(fits);
@@ -8107,11 +8151,23 @@ FIND_FIELD = """(() => {
     return 'found';
   }
   if (fits(document.activeElement)) return 'focused';
+  // A field the card names by its label: its aria-label, its <label>, its placeholder or its name.
+  if (wanted) {
+    const named = e => {
+      const tag = e.id && document.querySelector('label[for="' + CSS.escape(e.id) + '"]');
+      const around = e.closest('label');
+      return [e.getAttribute('aria-label'), tag && tag.innerText, around && around.innerText, e.placeholder, e.name]
+        .some(t => t && t.replace(/\\s+/g, ' ').trim().toLowerCase() === wanted);
+    };
+    const match = [...document.querySelectorAll('input, textarea')].filter(e => shown(e) && named(e)
+      && (e.type === 'password') === secret);
+    if (match.length) { match[0].focus(); return 'found'; }
+  }
   const found = secret ? all('input[type=password]') : [
     ...all('input[autocomplete="one-time-code"]'),
     ...all('input[name*=code i], input[id*=code i], input[name*=otp i], input[id*=otp i], input[name*=totp i]'),
     ...all('input[inputmode=numeric], input[type=tel], input[type=number]'),
-    ...all('input[type=text], input[type=email], input:not([type])').filter(e => !e.value)];
+    ...all('input[type=search], input[type=text], input[type=email], input:not([type])').filter(e => !e.value)];
   if (!found.length) return '';
   found[0].focus();
   return 'found';
@@ -8189,9 +8245,13 @@ def browser_open(url: str) -> dict:
 
 
 def browser_close(tab: str) -> None:
-    """Closes a tab. Chrome answers in plain text, not JSON, so its reply isn't read as one."""
+    """Closes a tab. Chrome answers in plain text, not JSON, so its reply isn't read as one. Closing the last
+    one would close Chrome's window, and on Linux Chrome then quits: a blank tab is opened first."""
     if not re.fullmatch(r"[A-Fa-f0-9]{16,64}", tab):
         raise BrowserError("That tab isn't open")
+    pages = [t for t in browser_json("/json/list") or [] if t.get("type") == "page"]
+    if [t.get("id") for t in pages] == [tab]:
+        browser_json("/json/new?about:blank", method="PUT")
     try:
         with urllib.request.urlopen(BOT_BROWSER_CDP + "/json/close/" + tab, timeout=5) as response:
             response.read()
@@ -8208,7 +8268,10 @@ class BrowserView:
         self.tab, self.socket_url = tab, socket_url
         self.changed = threading.Condition()
         self.seq, self.frame, self.size = 0, b"", (0, 0)
+        # How far the page is zoomed in the picture: under 1 for a desktop page fitted to the phone's width.
+        self.scale = 1.0
         self.seen = time.monotonic()
+        self.fronted = 0.0
         self.closed = False
         self.loop = asyncio.new_event_loop()
         self.ready = threading.Event()
@@ -8237,6 +8300,7 @@ class BrowserView:
                             self.seq += 1
                             self.frame = base64.b64decode(params["data"])
                             self.size = (meta.get("deviceWidth") or 0, meta.get("deviceHeight") or 0)
+                            self.scale = float(meta.get("pageScaleFactor") or 1) or 1.0
                             self.changed.notify_all()
                         await self.send("Page.screencastFrameAck", wait=False, sessionId=params["sessionId"])
         except Exception as error:
@@ -8271,19 +8335,46 @@ class BrowserView:
 
     def next_frame(self, after: int) -> tuple[int, bytes, tuple]:
         self.seen = time.monotonic()
+        fresh = lambda: self.seq > after or self.closed
         with self.changed:
-            self.changed.wait_for(lambda: self.seq > after or self.closed, timeout=BROWSER_FRAME_WAIT)
+            got = self.changed.wait_for(fresh, timeout=1.5)
+        if not got:
+            # No picture for a moment: the tab may have gone to the back, where Chrome stops drawing it.
+            self.keep_in_front()
+            with self.changed:
+                self.changed.wait_for(fresh, timeout=BROWSER_FRAME_WAIT - 1.5)
+        with self.changed:
             return self.seq, self.frame, self.size
 
+    def keep_in_front(self) -> None:
+        """Chrome draws only the tab in front of its window. Once a bot opened another tab, or the owner switched
+        tabs and back, the watched one stopped sending pictures and the last one stayed up while the page moved
+        on underneath. A tab being watched that has gone to the back is brought forward and pictured again."""
+        if time.monotonic() - self.fronted < 3:
+            return
+        self.fronted = time.monotonic()
+        try:
+            if self.evaluate("document.visibilityState") == "hidden":
+                self.call("Page.bringToFront")
+                self.refresh()
+        except (BrowserError, TimeoutError):
+            pass
+
     def point(self, x: float, y: float) -> tuple[float, float]:
+        """Where on the page a spot in the picture is. The picture is the phone-sized screen, and input goes in the
+        page's own coordinates, so a desktop page shown zoomed out (scale 0.35) needs the spot divided by its scale.
+        Sent as screen points, a tap in the middle of a desktop page landed a third of the way across it."""
         width, height = self.size
-        return max(0.0, min(1.0, x)) * width, max(0.0, min(1.0, y)) * height
+        return (max(0.0, min(1.0, x)) * width / self.scale, max(0.0, min(1.0, y)) * height / self.scale)
 
     def act(self, fields: dict) -> dict | None:
         self.seen = time.monotonic()
         kind = fields.get("kind")
         x, y = self.point(float(fields.get("x") or 0), float(fields.get("y") or 0))
         mouse = lambda kind_, at, **extra: self.call("Input.dispatchMouseEvent", type=kind_, x=at[0], y=at[1], **extra)
+        if kind in ("tap", "rightclick", "back", "forward", "reload", "navigate"):
+            # The owner is using this tab, so it's the one in front, and the one Chrome draws.
+            self.keep_in_front()
         if kind == "tap":
             # A second tap close behind the first arrives with clicks 2: a double-click, which selects a word.
             clicks = 2 if fields.get("clicks") == 2 else 1
@@ -8308,7 +8399,9 @@ class BrowserView:
                 mouse("mouseMoved", at, button="left", buttons=1)
             mouse("mouseReleased", points[-1], button="left", buttons=0, clickCount=1)
         elif kind == "scroll":
-            mouse("mouseWheel", (x, y), deltaX=float(fields.get("dx") or 0), deltaY=float(fields.get("dy") or 0))
+            # A finger's travel on the picture, so the page moves with it whatever its zoom.
+            mouse("mouseWheel", (x, y), deltaX=float(fields.get("dx") or 0) / self.scale,
+                  deltaY=float(fields.get("dy") or 0) / self.scale)
         elif kind == "text":
             into = None
             if fields.get("paste") is True:
@@ -8367,7 +8460,7 @@ class BrowserView:
         """A login from the phone's password manager. On a page with both boxes, the username then the password.
         On a two-step page (Google's), the username and Enter, then the password once its page shows it."""
         if username:
-            if self.evaluate(FIND_FIELD % ("false", "true")):
+            if self.evaluate(FIND_FIELD % ("false", "true", "''")):
                 self.fill(username, username=True)
                 if not self.evaluate(PASSWORD_SHOWN):
                     self.act({"kind": "key", "key": "Enter"})
@@ -8389,7 +8482,8 @@ class BrowserView:
         if password:
             self.fill(password, enter=True, secret=True)
 
-    def fill(self, text: str, field: str = "", enter: bool = False, secret: bool = False, username: bool = False) -> None:
+    def fill(self, text: str, field: str = "", enter: bool = False, secret: bool = False, username: bool = False,
+             label: str = "") -> None:
         """Types what the owner entered on a card into the page: into `field` when the card names one, else the
         field that fits, found on the page (the password box for a secret, else a code box). Typed a key at a
         time, as a person would, so a code split over six boxes moves along by itself. Never logged or kept."""
@@ -8400,7 +8494,8 @@ class BrowserView:
                 raise BrowserError("That field isn't on the page")
             self.call("DOM.focus", nodeId=found["nodeId"])
         else:
-            found = self.call("Runtime.evaluate", expression=FIND_FIELD % ("true" if secret else "false", "true" if username else "false"),
+            found = self.call("Runtime.evaluate", expression=FIND_FIELD % ("true" if secret else "false", "true" if username else "false",
+                                                                           json.dumps(label[:60])),
                               returnByValue=True)
             if not found.get("result", {}).get("result", {}).get("value"):
                 raise BrowserError("Couldn't find where to type it on the page")
@@ -8476,7 +8571,7 @@ def browser_fill(fields: dict) -> None:
     tab = site_tab(fields)
     field = str(fields.get("field") or "")[:200]
     browser_view(tab["id"]).fill(text, field, fields.get("enter") is True, fields.get("secret") is True,
-                                 fields.get("role") == "username")
+                                 fields.get("role") == "username", str(fields.get("label") or ""))
 
 
 def browser_sign_in(fields: dict) -> None:
@@ -8505,6 +8600,161 @@ def bot_browser_running(docker: str) -> bool:
     return done.returncode == 0
 
 
+# Every connection to the bot browser through one long-lived `docker exec`, with a small multiplexer at each end.
+# Each connection through its own `docker exec ... nc` started a process: 0.7 to 2.5 s before a request began,
+# so listing tabs took 2 to 3 s against the live view's 1.5 s and a fill check took three minutes. (A plain
+# socket to the container's own address is 7 ms, but macOS keeps Python off the local network without a
+# permission prompt.) Frames are a connection number, a kind (open, data, close) and the bytes. When the
+# multiplexer isn't running, a connection goes the old way.
+MUX_OPEN, MUX_DATA, MUX_CLOSE = 0, 1, 2
+MUX_SCRIPT = f"""import os, socket, struct, sys, threading
+out, lock, conns = sys.stdout.buffer, threading.Lock(), {{}}
+def emit(n, kind, data=b""):
+    with lock:
+        out.write(struct.pack(">IBI", n, kind, len(data)) + data); out.flush()
+def pump(n, s):
+    try:
+        while True:
+            d = s.recv(65536)
+            if not d: break
+            emit(n, 1, d)
+    except OSError: pass
+    finally:
+        conns.pop(n, None); emit(n, 2)
+        try: s.close()
+        except OSError: pass
+src = sys.stdin.buffer
+def exactly(k):
+    b = b""
+    while len(b) < k:
+        c = src.read(k - len(b))
+        if not c: os._exit(0)
+        b += c
+    return b
+while True:
+    n, kind, size = struct.unpack(">IBI", exactly(9))
+    data = exactly(size) if size else b""
+    if kind == 0:
+        try:
+            s = socket.create_connection(("127.0.0.1", {BOT_BROWSER_PORT}), timeout=5); s.settimeout(None)
+        except OSError:
+            emit(n, 2); continue
+        conns[n] = s
+        threading.Thread(target=pump, args=(n, s), daemon=True).start()
+    elif kind == 1 and n in conns:
+        try: conns[n].sendall(data)
+        except OSError: pass
+    elif kind == 2 and n in conns:
+        try: conns.pop(n).shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+"""
+
+
+class BrowserMux:
+    """The Mac's end: one `docker exec` carrying every connection, each a numbered stream of frames."""
+
+    def __init__(self, docker: str):
+        self.process = subprocess.Popen([docker, "exec", "-i", BOT_BROWSER_CONTAINER, "sh", "-c",
+                                         f"exec $(command -v python3 || echo /lsiopy/bin/python3) -u -c {shlex.quote(MUX_SCRIPT)}"],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+        self.lock = threading.Lock()
+        self.clients: dict[int, socket.socket] = {}
+        self.next = 0
+        threading.Thread(target=self.read, daemon=True).start()
+
+    @property
+    def alive(self) -> bool:
+        return self.process.poll() is None
+
+    def send(self, number: int, kind: int, data: bytes = b"") -> None:
+        with self.lock:
+            self.process.stdin.write(struct.pack(">IBI", number, kind, len(data)) + data)
+
+    def read(self) -> None:
+        stream = self.process.stdout
+        try:
+            while header := stream.read(9):
+                while len(header) < 9:
+                    more = stream.read(9 - len(header))
+                    if not more:
+                        raise EOFError
+                    header += more
+                number, kind, size = struct.unpack(">IBI", header)
+                data = b""
+                while len(data) < size:
+                    chunk = stream.read(size - len(data))
+                    if not chunk:
+                        raise EOFError
+                    data += chunk
+                client = self.clients.get(number)
+                if client is None:
+                    continue
+                if kind == MUX_DATA:
+                    with contextlib.suppress(OSError):
+                        client.sendall(data)
+                elif kind == MUX_CLOSE:
+                    self.clients.pop(number, None)
+                    with contextlib.suppress(OSError):
+                        client.shutdown(socket.SHUT_RDWR)
+        except (OSError, ValueError, EOFError, struct.error):
+            pass
+        finally:
+            # The multiplexer ended: every connection it carried ends with it, and the next goes the old way.
+            for client in list(self.clients.values()):
+                with contextlib.suppress(OSError):
+                    client.shutdown(socket.SHUT_RDWR)
+            self.clients.clear()
+
+    def carry(self, client: socket.socket) -> None:
+        with self.lock:
+            self.next += 1
+            number = self.next
+        self.clients[number] = client
+        try:
+            self.send(number, MUX_OPEN)
+            while chunk := client.recv(65536):
+                self.send(number, MUX_DATA, chunk)
+        except (OSError, ValueError):
+            pass
+        finally:
+            with contextlib.suppress(OSError, ValueError):
+                self.send(number, MUX_CLOSE)
+            self.clients.pop(number, None)
+            client.close()
+
+    def stop(self) -> None:
+        with contextlib.suppress(OSError, ValueError):
+            self.process.stdin.close()
+        with contextlib.suppress(Exception):
+            self.process.wait(timeout=3)
+        if self.process.poll() is None:
+            self.process.kill()
+        with contextlib.suppress(OSError):
+            self.process.stdout.close()
+
+
+browser_mux: BrowserMux | None = None
+
+
+def ensure_mux(docker: str) -> None:
+    global browser_mux
+    if browser_mux is None or not browser_mux.alive:
+        if browser_mux is not None:
+            browser_mux.stop()
+        try:
+            browser_mux = BrowserMux(docker)
+        except OSError:
+            browser_mux = None
+
+
+def bot_browser_answers() -> bool:
+    """Chrome itself answering, not just its port open: a hung Chromium kept the port and answered nothing."""
+    try:
+        return bool((browser_json("/json/version") or {}).get("Browser"))
+    except BrowserError:
+        return False
+
+
 def close_browser_prompt(tab: str) -> None:
     """Escape in the browser's own window, for a prompt Chrome draws itself (a passkey's, a permission's): it's
     not part of the page, so it's not in the live view's picture, and it holds the page until it's answered.
@@ -8531,6 +8781,13 @@ def start_bot_browser(docker: str) -> None:
 
 
 def forward_bot_browser(client: socket.socket, docker: str) -> None:
+    mux = browser_mux
+    if mux is not None and mux.alive:
+        return mux.carry(client)
+    forward_bot_browser_exec(client, docker)
+
+
+def forward_bot_browser_exec(client: socket.socket, docker: str) -> None:
     """One connection, piped through `docker exec ... nc`. Either side closing ends both, and the pipes are
     closed. Left running, each connection kept a process and its files, and the bridge ran out of files
     within the day. The end comes from closing nc's input, which `-N` turns into closing its socket, so nc
@@ -8580,13 +8837,30 @@ def bot_browser_loop() -> None:
     """While Bot browser is on in Integrations: keeps Chromium running in the sandbox and its port forwarded.
     Off, the forward stops taking connections and the browser is left as it is, sign-ins and all."""
     listener: socket.socket | None = None
+    wanted, silent = False, 0
     while True:
         try:
             docker = docker_binary()
-            if integration_on("botBrowser") and docker:
+            # A settings file that can't be read for a moment (once, too many open files) keeps the last answer,
+            # rather than switching the browser off until the bridge restarts.
+            with contextlib.suppress(OSError, ValueError):
+                wanted = read_json(INTEGRATIONS).get("botBrowser") is True
+            if wanted and docker:
                 if not bot_browser_running(docker):
                     print("bot browser: starting Chromium in the sandbox", flush=True)
                     start_bot_browser(docker)
+                    silent = 0
+                ensure_mux(docker)
+                if listener is not None:
+                    # Open but not answering, twice running: a hung browser, started again.
+                    silent = 0 if bot_browser_answers() else silent + 1
+                    if silent >= 2:
+                        print("bot browser: Chromium stopped answering; starting it again", flush=True)
+                        subprocess.run([docker, "exec", BOT_BROWSER_CONTAINER, "pkill", "-f", "user-data-dir=/config/bot-browser"],
+                                       capture_output=True, timeout=15)
+                        time.sleep(2)
+                        start_bot_browser(docker)
+                        silent = 0
                 if listener is None:
                     listener = socket.socket()
                     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -8602,7 +8876,7 @@ def bot_browser_loop() -> None:
                         print(f"bot browser: forwarding 127.0.0.1:{BOT_BROWSER_PORT}", flush=True)
                 if listener is not None:
                     deadline = time.monotonic() + 30
-                    while time.monotonic() < deadline and integration_on("botBrowser"):
+                    while time.monotonic() < deadline and wanted:
                         with contextlib.suppress(socket.timeout):
                             client, _ = listener.accept()
                             threading.Thread(target=forward_bot_browser, args=(client, docker), daemon=True).start()
