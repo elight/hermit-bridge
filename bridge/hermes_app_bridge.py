@@ -3673,8 +3673,11 @@ def thread_messages(account: str, message: str, cache: dict) -> list[dict]:
         except (ValueError, OSError, subprocess.SubprocessError):
             data = {}
         if args[1] == "thread" and (data.get("thread") or {}).get("messages"):
-            found = [{"id": m.get("id"), "at": int(m.get("internalDate") or 0) / 1000,
-                      "sent": "SENT" in (m.get("labelIds") or [])} for m in data["thread"]["messages"]]
+            for m in data["thread"]["messages"]:
+                headers = {h.get("name"): str(h.get("value") or "") for h in (m.get("payload") or {}).get("headers") or []}
+                found.append({"id": m.get("id"), "at": int(m.get("internalDate") or 0) / 1000,
+                              "sent": "SENT" in (m.get("labelIds") or []),
+                              "to": [a.lower() for a in EMAIL.findall(headers.get("To", ""))]})
             break
         thread = (data.get("message") or data).get("threadId") if isinstance(data, dict) else None
         if thread and thread != message:
@@ -3725,10 +3728,19 @@ def settle_cards(run_check=None) -> int:
                 if ref and ref[0] in accounts:
                     checked += 1
                     messages = thread_messages(ref[0], ref[1], threads)
-                    theirs = next((m["at"] for m in messages if m["id"] == ref[1]), stamp)
+                    message = next((m for m in messages if m["id"] == ref[1]), None)
+                    theirs = message["at"] if message else stamp
                     replies = [m["at"] for m in messages if m["sent"] and m["at"] > theirs]
+                    later = [m["at"] for m in messages if not m["sent"] and m["at"] > theirs]
                     if replies:
                         how = {"how": "replied", "at": max(replies), "account": ref[0]}
+                    elif message and message["to"] and ref[0].lower() not in message["to"] \
+                            and not message["sent"]:
+                        # Only on Cc or Bcc: it's for the owner to know, not to answer.
+                        how = {"how": "fyi", "at": theirs, "account": ref[0]}
+                    elif later:
+                        # The thread has moved on; its newer message is what matters now.
+                        how = {"how": "newer", "at": max(later), "account": ref[0]}
                 elif (address := draft_to(card)) and accounts:
                     checked += 1
                     for account in sorted(accounts):
@@ -4166,6 +4178,8 @@ def subject_view(name: str) -> dict:
         items.append({"kind": "card", "profile": profile, "session": session_id, "message": row_id,
                       "title": str(card.get("title") or "")[:200], "app": card.get("app"),
                       "status": card.get("status"), "at": stamp, "waiting": waits,
+                      # A notice about mail is answered in Gmail, not chosen: it isn't a decision.
+                      **({"mail": True} if gmail_ref(card) else {}),
                       **({"settled": settled} if settled else {})})
     sources = project_sources(slug, store, cards)
     # The board is a fallback: shown only for a project with no source of truth elsewhere.
@@ -4654,9 +4668,16 @@ Mail is the record of what actually happened. When a card says something should 
 shows the owner sent it afterwards, it is done: never list it as open. A card marked done is done.
 
 Write JSON only:
-{"line": one plain sentence on where it stands and what's next,
- "information": up to 5 facts the owner needs now (stage, what the other side said, dates, numbers),
- "actions": up to 5 things still open, each with "who": "you" (the owner), "them" (the other side) or "bot"}
+{"line": one plain sentence on where it stands now and what's next,
+ "information": up to 4 facts that are true now and matter for what happens next: what's agreed, what's
+   pending and with whom, dates ahead, numbers. Not a history: never "X was set for", "on 11/30 you replied",
+   "the call went ahead". A past event belongs only when it's the reason things stand as they do, and then in
+   a few words.
+ "actions": up to 5 things still open, each with "who": "you" (the owner), "them" (the other side) or "bot".
+   Unanswered mail to the owner is an action: "Reply to Pam's Dec 2 note about the call".}
+
+A card's claim is what a bot believed that day. When it's more than five days old and nothing newer backs it,
+leave it out rather than state it as true now.
 Each information and action item is {"text": "...", "evidence": ["m2", "c5"]}, citing the evidence it rests
 on. An item you can't tie to evidence, or that you'd be guessing at, is left out. Short plain sentences, with
 names and dates; compare dates with today and say plainly what's past. Never tell the owner to check something
@@ -4734,7 +4755,8 @@ def brief_evidence(cards: list[dict], mail: list[dict]) -> tuple[list[dict], dic
     shown, points = [], {}
     for index, entry in enumerate(sorted(cards, key=lambda c: c["at"])[-24:], 1):
         card = entry["card"]
-        status = "done: " + {"replied": "the owner replied", "sent": "the owner sent it"}[entry["settled"]["how"]] \
+        status = "done: " + {"replied": "the owner replied", "sent": "the owner sent it", "fyi": "the owner was only copied",
+                             "newer": "newer mail in the thread"}.get(entry["settled"]["how"], "dealt with") \
             if entry.get("settled") else ("waiting on the owner" if entry.get("waiting") else None)
         fields = "; ".join(f"{f.get('label')}: {f.get('value')}" for f in card.get("fields") or [] if isinstance(f, dict))
         shown.append({"id": f"c{index}", "when": when_said(entry["at"]), "bot": entry["profile"],
