@@ -3614,6 +3614,182 @@ def stored_card(content: str | None) -> dict:
     return card if isinstance(card, dict) else {}
 
 
+# ---- Settled elsewhere: a card waits on the owner until the owner has dealt with it, wherever they did. A
+# "wrote back" card is dealt with once they've replied in that Gmail thread; a mail draft once they've sent mail
+# to its recipient. The Mac checks Gmail every few minutes and keeps what it found, with how and when, so
+# Waiting on You and projects never show something that's done.
+
+SETTLED = STATE / "settled.json"
+SETTLE_EVERY = 600
+SETTLE_THREADS = 80
+SETTLE_DAYS = 14
+GMAIL_LINK = re.compile(r"https://mail\.google\.com/mail/[^\s\"']*?authuser=([^&#\s\"']+)[^\s\"']*#[a-z]+/(?:[^/\s\"']+/)?([0-9a-f]{16})")
+settled_cache: dict = {"at": 0.0, "keys": set()}
+
+
+def settled_elsewhere() -> set[str]:
+    """Cards settled outside the chat, by "<bot home>:<message id>", read again at most every few seconds."""
+    if time.time() - settled_cache["at"] > 5:
+        saved = read_state(SETTLED)
+        settled_cache["keys"] = set((saved.get("cards") or {}).keys())
+        settled_cache["at"] = time.time()
+    return settled_cache["keys"]
+
+
+def settled_how(home: pathlib.Path, row_id: str) -> dict | None:
+    return (read_state(SETTLED).get("cards") or {}).get(f"{home}:{row_id}")
+
+
+def gmail_ref(card: dict) -> tuple[str, str] | None:
+    """The account and message a card is about, from its Gmail link."""
+    links = [card.get("url")] + [a.get("url") for a in card.get("actions") or [] if isinstance(a, dict)]
+    for link in links:
+        found = GMAIL_LINK.search(str(link or ""))
+        if found:
+            return urllib.parse.unquote(found.group(1)), found.group(2)
+    return None
+
+
+def draft_to(card: dict) -> str | None:
+    """The one address a mail draft card is to."""
+    if str(card.get("app") or "").lower() not in ("mail", "email", "gmail"):
+        return None
+    for field in card.get("fields") or []:
+        if isinstance(field, dict) and str(field.get("label") or "").lower() == "to":
+            found = re.findall(r"[\w.+-]+@[\w-]+\.[\w.-]+", str(field.get("value") or ""))
+            return found[0].lower() if len(found) == 1 else None
+    return None
+
+
+def thread_messages(account: str, message: str, cache: dict) -> list[dict]:
+    """The messages of the thread a message is in: id, time and whether the owner sent it."""
+    if (account, message) in cache:
+        return cache[(account, message)]
+    found = []
+    for args in (["gmail", "thread", "get", message], ["gmail", "get", message]):
+        try:
+            done = run_gog([*args, "--account", account], timeout=40)
+            data = json.loads(done.stdout) if done.returncode == 0 else {}
+        except (ValueError, OSError, subprocess.SubprocessError):
+            data = {}
+        if args[1] == "thread" and (data.get("thread") or {}).get("messages"):
+            found = [{"id": m.get("id"), "at": int(m.get("internalDate") or 0) / 1000,
+                      "sent": "SENT" in (m.get("labelIds") or [])} for m in data["thread"]["messages"]]
+            break
+        thread = (data.get("message") or data).get("threadId") if isinstance(data, dict) else None
+        if thread and thread != message:
+            found = thread_messages(account, thread, cache)
+            break
+    cache[(account, message)] = found
+    return found
+
+
+def sent_to_since(account: str, address: str, since: float, cache: dict) -> float | None:
+    """When the owner last sent mail to an address after a moment, if they did."""
+    key = (account, address, int(since // 86400))
+    if key not in cache:
+        day = datetime.date.fromtimestamp(since - 86400).strftime("%Y/%m/%d")
+        try:
+            done = run_gog(["gmail", "search", f"in:sent to:{address} after:{day}", "--account", account, "--max", "5"],
+                           timeout=40)
+            data = json.loads(done.stdout) if done.returncode == 0 else {}
+        except (ValueError, OSError, subprocess.SubprocessError):
+            data = {}
+        cache[key] = [found["at"] for found in mail_threads(data) if found["sent"]]
+    later = [stamp for stamp in cache[key] if stamp > since]
+    return max(later) if later else None
+
+
+def settle_cards(run_check=None) -> int:
+    """Looks at every recent card that waits on the owner and is about mail, and keeps the ones already dealt
+    with in Gmail. Returns how many were newly settled."""
+    saved = read_state(SETTLED)
+    known = saved.get("cards") or {}
+    threads, sent, checked, new = {}, {}, 0, 0
+    try:
+        accounts = set(calendar_accounts())
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+        return 0
+    for profile, home in homes().items():
+        for session_id in recent_sessions(home, SETTLE_DAYS):
+            _unread, needs = session_counts(home, session_id, 0, closed_cards(profile, session_id))
+            for need in needs:
+                key = f"{home}:{need['card']}"
+                if key in known or checked >= SETTLE_THREADS:
+                    continue
+                card, stamp = card_row(home, need["card"])
+                if not card:
+                    continue
+                how = None
+                ref = gmail_ref(card)
+                if ref and ref[0] in accounts:
+                    checked += 1
+                    messages = thread_messages(ref[0], ref[1], threads)
+                    theirs = next((m["at"] for m in messages if m["id"] == ref[1]), stamp)
+                    replies = [m["at"] for m in messages if m["sent"] and m["at"] > theirs]
+                    if replies:
+                        how = {"how": "replied", "at": max(replies), "account": ref[0]}
+                elif (address := draft_to(card)) and accounts:
+                    checked += 1
+                    for account in sorted(accounts):
+                        when = sent_to_since(account, address, stamp, sent)
+                        if when:
+                            how = {"how": "sent", "at": when, "account": account, "to": address}
+                            break
+                if how:
+                    known[key] = how | {"checked": time.time()}
+                    new += 1
+    if new:
+        cutoff = time.time() - 30 * 86400
+        write_json(SETTLED, {"cards": {k: v for k, v in known.items() if float(v.get("checked") or 0) > cutoff}})
+        settled_cache["at"] = 0
+        print(f"settle: {new} cards already dealt with in Gmail", flush=True)
+    return new
+
+
+def mail_threads(data) -> list[dict]:
+    """Threads from a gog search: id, newest time, sender, subject, and whether the owner sent the newest."""
+    found = []
+    for thread in (data.get("threads") or []) if isinstance(data, dict) else []:
+        try:
+            at = datetime.datetime.fromisoformat(str(thread.get("internalDateIso"))).timestamp()
+        except ValueError:
+            continue
+        found.append({"id": str(thread.get("id") or ""), "at": at, "from": str(thread.get("from") or "")[:120],
+                      "subject": str(thread.get("subject") or "")[:160], "sent": "SENT" in (thread.get("labels") or []),
+                      "count": thread.get("messageCount")})
+    return found
+
+
+def recent_sessions(home: pathlib.Path, days: int) -> list[str]:
+    try:
+        with read_only(home / "state.db") as connection:
+            return [row[0] for row in connection.execute(
+                "select distinct session_id from messages where tool_name in ('hermes_card', 'hermit_browser_help') "
+                "and timestamp>?", (time.time() - days * 86400,)).fetchall()]
+    except sqlite3.Error:
+        return []
+
+
+def card_row(home: pathlib.Path, row_id: str) -> tuple[dict | None, float]:
+    try:
+        with read_only(home / "state.db") as connection:
+            row = connection.execute("select content, timestamp from messages where id=?", (int(row_id),)).fetchone()
+        return ((json.loads(row[0]) or {}).get("card"), float(row[1] or 0)) if row else (None, 0.0)
+    except (sqlite3.Error, ValueError, TypeError, AttributeError):
+        return None, 0.0
+
+
+def settle_loop() -> None:
+    time.sleep(60)
+    while True:
+        try:
+            settle_cards()
+        except Exception as error:
+            print(f"settle: {type(error).__name__}", flush=True)
+        time.sleep(SETTLE_EVERY)
+
+
 def reply_text(content: str | None) -> str:
     """What you actually said, without the app's marker or the hidden details after the first line."""
     return (content or "").replace(APP_MARKER, "").strip().split("\n", 1)[0].strip()
@@ -3671,7 +3847,8 @@ def session_counts(home: pathlib.Path, session_id: str, read_at: float,
             # From the turn that just ended: nothing said by you since, at most its own reply after it,
             # and recent. An older card still waits in the inbox, but it isn't this reply's question.
             fresh = not said and replies_since <= 1 and now - float(stamp or 0) <= FRESH_CARD_SECONDS
-            settled = str(row_id) in closed or bool(answers & said) or settled_by_send
+            settled = str(row_id) in closed or bool(answers & said) or settled_by_send \
+                or f"{home}:{row_id}" in settled_elsewhere()
             cards.append((str(row_id), card_identity(content), need, fresh, settled))
     # When a chat is compacted, Hermes writes its history again: a card's copy gets a new time while your
     # answer keeps its own, so the copy looks unanswered. A copy is as settled as the first one written.
@@ -3977,14 +4154,19 @@ def subject_view(name: str) -> dict:
     names = project_names(slug, store)
     project = store["projects"].get(slug) or {}
     items, state, waiting, cards = [], load_inbox(), {}, []
+    entries = []
     for profile, session_id, row_id, card, stamp in subject_cards(time.time() - SUBJECT_DAYS * 86400):
         if subject_slug(card.get("subject")) not in names:
             continue
         cards.append((profile, card, stamp))
+        waits = row_id in session_waiting(waiting, profile, session_id, state)
+        settled = settled_how(homes()[profile], row_id) if profile in homes() else None
+        entries.append({"profile": profile, "session": session_id, "message": row_id, "card": card, "at": stamp,
+                        "waiting": waits, "settled": settled})
         items.append({"kind": "card", "profile": profile, "session": session_id, "message": row_id,
                       "title": str(card.get("title") or "")[:200], "app": card.get("app"),
-                      "status": card.get("status"), "at": stamp,
-                      "waiting": row_id in session_waiting(waiting, profile, session_id, state)})
+                      "status": card.get("status"), "at": stamp, "waiting": waits,
+                      **({"settled": settled} if settled else {})})
     sources = project_sources(slug, store, cards)
     # The board is a fallback: shown only for a project with no source of truth elsewhere.
     for task in ([] if any(s.get("key") for s in sources) else kanban_tasks(names)):
@@ -3995,7 +4177,8 @@ def subject_view(name: str) -> dict:
             items.append({"kind": "tiding", "id": card.get("id"), "title": str(card.get("title") or "")[:200],
                           "body": str(card.get("body") or "")[:400], "at": float(card.get("at") or 0)})
     items.sort(key=lambda item: item["at"], reverse=True)
-    writing = start_summary(slug, cards)
+    # With areas, the page leads with its brief; without, the old summary.
+    writing = start_brief(slug, entries) if store["areas"] else start_summary(slug, cards)
     return {"subject": project.get("name") or name, "slug": slug, "state": project.get("state", "active"),
             "summary": (project.get("summary") or {}).get("text"), "summarizing": writing,
             "suggested_type": project.get("suggested_type") if not project.get("type") else None,
@@ -4005,7 +4188,8 @@ def subject_view(name: str) -> dict:
             "types": [{"name": n, "key": t["key"]} for n, t in sorted(store["types"].items())],
             "area": project.get("area") if project.get("area") in store["areas"] else None,
             "stage": project.get("stage"),
-            "areas": [{"slug": slug, "name": a["name"], "stages": a["stages"]} for slug, a in store["areas"].items()]}
+            "areas": [{"slug": slug, "name": a["name"], "stages": a["stages"]} for slug, a in store["areas"].items()],
+            "brief": project.get("brief") if store["areas"] else None}
 
 
 # Projects: the subjects the owner shapes. Hermit keeps one list across every bot, with Focus, Quiet and
@@ -4449,6 +4633,235 @@ def write_summary(slug: str, cards: list[tuple[str, dict, float]], post=None) ->
         if guess and not project.get("type"):
             project["suggested_type"] = guess
         write_json(PROJECTS, store)
+
+
+# ---- The brief: what a project page leads with. Information and Actions, each item citing the mail or card it
+# rests on, written from the project's cards and its people's recent mail. Mail is the record of what happened:
+# a card that said something should go out is done once mail shows it went. Decisions are the project's cards
+# still waiting on the owner, after Gmail has been checked. Nothing without evidence is shown.
+
+BRIEF_EVERY = 1800
+BRIEF_PEOPLE = 4
+BRIEF_THREADS = 6
+BRIEF_MAIL_DAYS = 45
+BRIEF_ITEMS = 5
+EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+briefing: set[str] = set()
+BRIEF_INSTRUCTIONS = """You keep a project's brief for its owner, from the evidence listed: cards their assistants sent
+(c1, c2, ...) and mail with the people involved (m1, m2, ...). Today's date is given.
+
+Mail is the record of what actually happened. When a card says something should be sent or done, and mail
+shows the owner sent it afterwards, it is done: never list it as open. A card marked done is done.
+
+Write JSON only:
+{"line": one plain sentence on where it stands and what's next,
+ "information": up to 5 facts the owner needs now (stage, what the other side said, dates, numbers),
+ "actions": up to 5 things still open, each with "who": "you" (the owner), "them" (the other side) or "bot"}
+Each information and action item is {"text": "...", "evidence": ["m2", "c5"]}, citing the evidence it rests
+on. An item you can't tie to evidence, or that you'd be guessing at, is left out. Short plain sentences, with
+names and dates; compare dates with today and say plainly what's past. Never tell the owner to check something
+themselves."""
+
+
+def thread_read(account: str, thread: str, cache: dict) -> dict:
+    """A thread as the brief needs it: everyone on it, and its newest message's sender, time and whether the
+    owner sent it. A search only says who started a thread, which once read as "Tina replied" when the newest
+    message was the owner's."""
+    key = ("thread", account, thread)
+    if key not in cache:
+        try:
+            done = run_gog(["gmail", "thread", "get", thread, "--account", account], timeout=40)
+            data = json.loads(done.stdout) if done.returncode == 0 else {}
+        except (ValueError, OSError, subprocess.SubprocessError):
+            data = {}
+        people, newest = [], None
+        for message in (data.get("thread") or {}).get("messages") or []:
+            headers = {h.get("name"): str(h.get("value") or "") for h in (message.get("payload") or {}).get("headers") or []}
+            for name in ("From", "To", "Cc"):
+                people += [a.lower() for a in EMAIL.findall(headers.get(name, ""))]
+            at = int(message.get("internalDate") or 0) / 1000
+            if newest is None or at >= newest["at"]:
+                newest = {"at": at, "from": headers.get("From", "")[:120], "sent": "SENT" in (message.get("labelIds") or [])}
+        cache[key] = {"people": people, "newest": newest}
+    return cache[key]
+
+
+def thread_people(account: str, thread: str, cache: dict) -> list[str]:
+    return thread_read(account, thread, cache)["people"]
+
+
+def project_people(cards: list[dict], accounts: set[str], cache: dict) -> tuple[list[str], set[str]]:
+    """The people a project is with, most mentioned first, and the accounts its mail is in. The owner's own
+    addresses and colleagues on their domains are left out."""
+    own_domains = {a.split("@")[1] for a in accounts}
+    counts, used = collections.Counter(), set()
+    for card in cards:
+        ref = gmail_ref(card)
+        if ref and ref[0] in accounts and len(used) < BRIEF_THREADS:
+            used.add(ref[0])
+            counts.update(thread_people(ref[0], ref[1], cache))
+        text = " ".join(str(f.get("value") or "") for f in card.get("fields") or [] if isinstance(f, dict))
+        counts.update(a.lower() for a in EMAIL.findall(text))
+    people = [a for a, _ in counts.most_common() if a.split("@")[1] not in own_domains
+              and not a.startswith(("noreply", "no-reply", "notifications", "calendar-notification"))]
+    return people[:BRIEF_PEOPLE], used or set(accounts)
+
+
+def project_mail(people: list[str], accounts: set[str]) -> list[dict]:
+    """Recent threads with a project's people, newest first, from each account they're in."""
+    if not people:
+        return []
+    query = "(" + " OR ".join(f"from:{a} OR to:{a}" for a in people) + f") newer_than:{BRIEF_MAIL_DAYS}d"
+    found = []
+    for account in sorted(accounts):
+        try:
+            done = run_gog(["gmail", "search", query, "--account", account, "--max", "12"], timeout=40)
+            data = json.loads(done.stdout) if done.returncode == 0 else {}
+        except (ValueError, OSError, subprocess.SubprocessError):
+            data = {}
+        found += [t | {"account": account} for t in mail_threads(data)]
+    return sorted(found, key=lambda t: -t["at"])[:16]
+
+
+def when_said(stamp: float) -> str:
+    days = (datetime.date.today() - datetime.date.fromtimestamp(stamp)).days
+    ago = "today" if days == 0 else "yesterday" if days == 1 else f"{days} days ago"
+    return f"{datetime.datetime.fromtimestamp(stamp).strftime('%a %b %-d %-I:%M %p')} ({ago})"
+
+
+def brief_evidence(cards: list[dict], mail: list[dict]) -> tuple[list[dict], dict]:
+    """What the model reads, and what each citation points to, for the app."""
+    shown, points = [], {}
+    for index, entry in enumerate(sorted(cards, key=lambda c: c["at"])[-24:], 1):
+        card = entry["card"]
+        status = "done: " + {"replied": "the owner replied", "sent": "the owner sent it"}[entry["settled"]["how"]] \
+            if entry.get("settled") else ("waiting on the owner" if entry.get("waiting") else None)
+        fields = "; ".join(f"{f.get('label')}: {f.get('value')}" for f in card.get("fields") or [] if isinstance(f, dict))
+        shown.append({"id": f"c{index}", "when": when_said(entry["at"]), "bot": entry["profile"],
+                      "title": str(card.get("title") or "")[:160], "body": str(card.get("body") or "")[:300],
+                      "fields": fields[:240], **({"status": status} if status else {})})
+        points[f"c{index}"] = {"kind": "card", "title": str(card.get("title") or "")[:120], "at": entry["at"],
+                               "profile": entry["profile"], "session": entry["session"], "message": entry["message"]}
+    for index, thread in enumerate(mail, 1):
+        shown.append({"id": f"m{index}", "when": when_said(thread["at"]), "subject": thread["subject"],
+                      "newest message from": "the owner" if thread["sent"] else thread["from"],
+                      "messages": thread.get("count")})
+        points[f"m{index}"] = {"kind": "mail", "title": thread["subject"] or "(no subject)", "at": thread["at"],
+                               "url": f"https://mail.google.com/mail/?authuser={thread['account']}#all/{thread['id']}",
+                               "sent": thread["sent"]}
+    return shown, points
+
+
+def write_brief(slug: str, cards: list[dict], post=None) -> None:
+    model = projects_model()
+    if not model:
+        return
+    try:
+        accounts = set(calendar_accounts())
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+        accounts = set()
+    cache = {}
+    people, used = project_people([c["card"] for c in cards], accounts, cache) if accounts else ([], set())
+    mail = project_mail(people, used) if people else []
+    for thread in mail[:10]:
+        # Who wrote last, from the thread itself.
+        newest = thread_read(thread["account"], thread["id"], cache)["newest"]
+        if newest:
+            thread.update(at=newest["at"], sent=newest["sent"], **({"from": newest["from"]} if newest["from"] else {}))
+    mail.sort(key=lambda t: -t["at"])
+    shown, points = brief_evidence(cards, mail)
+    store = load_projects()
+    project = store["projects"].get(slug) or {}
+    area = store["areas"].get(project.get("area") or "") or {}
+    messages = [{"role": "system", "content": BRIEF_INSTRUCTIONS},
+                {"role": "user", "content": json.dumps({
+                    "project": project.get("name") or slug, "today": datetime.date.today().strftime("%A %B %-d, %Y"),
+                    "area": area.get("name"), "stage": project.get("stage"), "stages": area.get("stages"),
+                    "evidence": shown}, ensure_ascii=False)}]
+    response = front_request(model, messages, None, max_tokens=1500, post=post, temperature=0, seconds=BACKFILL_SECONDS)
+    text = str((((response.get("choices") or [{}])[0] or {}).get("message") or {}).get("content") or "")
+    text = re.sub(r"<think>.*?(</think>|$)", "", text, flags=re.S)
+    answer = json.loads(text[text.index("{"):text.rindex("}") + 1])
+
+    def items(name: str, keep_who: bool) -> list[dict]:
+        kept = []
+        for item in answer.get(name) or []:
+            if not isinstance(item, dict):
+                continue
+            cited = [points[e] for e in item.get("evidence") or [] if isinstance(e, str) and e in points]
+            words = " ".join(str(item.get("text") or "").split())[:300]
+            # No evidence, no item: a claim that can't be traced isn't shown.
+            if not words or not cited:
+                continue
+            entry = {"text": words, "evidence": cited[:3]}
+            if keep_who:
+                entry["who"] = item.get("who") if item.get("who") in ("you", "them", "bot") else "you"
+            kept.append(entry)
+        return kept[:BRIEF_ITEMS]
+
+    brief = {"line": " ".join(str(answer.get("line") or "").split())[:300], "information": items("information", False),
+             "actions": items("actions", True), "at": time.time(), "key": brief_key(cards),
+             "people": people, "mail": len(mail)}
+    with projects_lock:
+        store = load_projects()
+        if slug in store["projects"]:
+            store["projects"][slug]["brief"] = brief
+            if brief["line"]:
+                store["projects"][slug]["summary"] = {"text": brief["line"], "at": time.time(),
+                                                      "cards": len(cards), "newest": max(c["at"] for c in cards)}
+            write_json(PROJECTS, store)
+
+
+def brief_key(cards: list[dict]) -> str:
+    """What a brief was written from: its cards, and which of them were settled or waiting."""
+    parts = sorted(f"{c['profile']}:{c['message']}:{bool(c.get('waiting'))}:{bool(c.get('settled'))}" for c in cards)
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+
+
+def start_brief(slug: str, cards: list[dict], post=None) -> bool:
+    """Writes the brief in the background when its cards changed, or it's half an hour old, since mail moves on
+    its own."""
+    if not cards or not integration_on("subjects"):
+        return False
+    project = load_projects()["projects"].get(slug)
+    if not project:
+        return False
+    done = project.get("brief") or {}
+    if done.get("key") == brief_key(cards) and time.time() - float(done.get("at") or 0) < BRIEF_EVERY:
+        return False
+    with summary_lock:
+        if slug in briefing:
+            return True
+        briefing.add(slug)
+
+    def run():
+        try:
+            write_brief(slug, cards, post=post)
+        except Exception as error:
+            print(f"projects: no brief for {slug}: {type(error).__name__}", flush=True)
+        finally:
+            with summary_lock:
+                briefing.discard(slug)
+
+    threading.Thread(target=run, daemon=True).start()
+    return True
+
+
+def wrong_item(fields: dict) -> None:
+    """The owner says a brief item is wrong: it goes, and the brief is written again. Kept to measure accuracy."""
+    name = " ".join(str(fields.get("name") or "").split())[:60]
+    text = str(fields.get("wrong") or "")[:300]
+    with projects_lock:
+        store = load_projects()
+        slug = project_slug(subject_slug(name), store)
+        brief = (store["projects"].get(slug) or {}).get("brief") or {}
+        for part in ("information", "actions"):
+            brief[part] = [item for item in brief.get(part) or [] if item.get("text") != text]
+        brief["at"] = 0
+        write_json(PROJECTS, store)
+    with open(STATE / "brief-wrong.jsonl", "a") as log:
+        log.write(json.dumps({"at": time.time(), "project": slug, "text": text,
+                              "note": str(fields.get("note") or "")[:300]}) + "\n")
 
 
 def mirror_projects(changes: list[tuple[str, str, bool]], bots: list[str]) -> None:
@@ -10681,6 +11094,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.guarded(lambda: (change_area(fields["area_change"]), projects_view())[1])
             if fields.get("suggestion"):
                 return self.guarded(lambda: (answer_suggestion(fields), projects_view())[1])
+            if fields.get("wrong"):
+                return self.guarded(lambda: (wrong_item(fields), projects_view())[1])
             return self.guarded(lambda: change_project(fields))
         if path.startswith("/tidings"):
             data = self.body()
@@ -11060,6 +11475,7 @@ if __name__ == "__main__":
     threading.Thread(target=servers_loop, daemon=True).start()
     threading.Thread(target=tidings_loop, daemon=True).start()
     threading.Thread(target=watch_loop, daemon=True).start()
+    threading.Thread(target=settle_loop, daemon=True).start()
     threading.Thread(target=prep_loop, daemon=True).start()
     threading.Thread(target=signals_loop, daemon=True).start()
     threading.Thread(target=tidy_loop, daemon=True).start()
