@@ -3771,7 +3771,28 @@ def load_card_projects() -> dict:
     saved = read_state(CARD_PROJECTS)
     return {"assigned": {k: v for k, v in (saved.get("assigned") or {}).items() if isinstance(v, str)},
             "checked": {k: True for k in saved.get("checked") or {} if isinstance(k, str)},
+            # Which area a card with no project belongs to, for that area's pulse.
+            "areas": {k: v for k, v in (saved.get("areas") or {}).items() if isinstance(v, str)},
+            "area_checked": {k: True for k in saved.get("area_checked") or {} if isinstance(k, str)},
             "ran": saved.get("ran")}
+
+
+BACKFILL_AREAS = """
+
+The owner sorts their life and work into areas, listed with what each is about, and has chosen their projects
+already. Use only the existing project names: when a card is about none of them, its project is null. Never
+make up a new project. Also give each card the area it belongs to, by its name from the list, or null when none
+fits: {"id": ..., "project": ..., "area": ...}. A card can belong to an area without belonging to a project: a
+daily digest or a cost report belongs to its area."""
+
+
+def needs_area(profile: str, row_id: str, card: dict, saved: dict, store: dict) -> bool:
+    """A card not in a kept project with an area, not yet given an area of its own."""
+    if card_key(profile, row_id) in saved["area_checked"]:
+        return False
+    name = card.get("subject") or saved["assigned"].get(card_key(profile, row_id))
+    project = store["projects"].get(project_slug(subject_slug(name), store)) if subject_slug(name) else None
+    return not (project and not project.get("merged") and project.get("area") in store["areas"])
 
 
 def backfill_projects(post=None) -> dict:
@@ -3784,17 +3805,23 @@ def backfill_projects(post=None) -> dict:
         raise VoiceError(f"There's no model on your {host_word()} to sort cards with")
     saved, store = load_card_projects(), load_projects()
     known = sorted({p["name"] for p in projects_view()["projects"] if p["state"] != "archived"})
+    areas = {slug: area for slug, area in store["areas"].items()}
     waiting = [(profile, row_id, card) for profile, _s, row_id, card, _t in
                recent_cards(time.time() - SUBJECT_DAYS * 86400)
-               if not subject_slug(card.get("subject")) and card_key(profile, row_id) not in saved["checked"]]
+               if (not subject_slug(card.get("subject")) and card_key(profile, row_id) not in saved["checked"])
+               or (areas and needs_area(profile, row_id, card, saved, store))]
     assigned = checked = 0
     for start in range(0, len(waiting), BACKFILL_BATCH):
         batch = waiting[start:start + BACKFILL_BATCH]
         listed = [{"id": card_key(profile, row_id), "bot": profile, "app": card.get("app"),
                    "title": str(card.get("title") or "")[:160], "subtitle": str(card.get("subtitle") or "")[:160],
                    "body": str(card.get("body") or "")[:240]} for profile, row_id, card in batch]
-        messages = [{"role": "system", "content": BACKFILL_INSTRUCTIONS},
-                    {"role": "user", "content": json.dumps({"existing_projects": known, "cards": listed})}]
+        asked = {"existing_projects": known, "cards": listed}
+        if areas:
+            asked["areas"] = [{"name": a["name"], "about": a.get("about") or "", "bots": a.get("bots") or []}
+                              for a in areas.values()]
+        messages = [{"role": "system", "content": BACKFILL_INSTRUCTIONS + (BACKFILL_AREAS if areas else "")},
+                    {"role": "user", "content": json.dumps(asked)}]
         try:
             response = front_request(model, messages, None, max_tokens=4000, post=post, temperature=0,
                                      seconds=BACKFILL_SECONDS)
@@ -3813,6 +3840,17 @@ def backfill_projects(post=None) -> dict:
                 name = " ".join(str(answer.get("project") or "").split())[:60]
                 current["checked"][answer["id"]] = True
                 checked += 1
+                if areas and subject_slug(name) not in {subject_slug(k) for k in known}:
+                    # With areas, a card only joins a project the owner has. One sorted before keeps what it had.
+                    name = ""
+                if areas:
+                    current["area_checked"][answer["id"]] = True
+                    area = subject_slug(answer.get("area"))
+                    area = next((slug for slug, a in areas.items() if subject_slug(a["name"]) == area), None)
+                    if area:
+                        current["areas"][answer["id"]] = area
+                    else:
+                        current["areas"].pop(answer["id"], None)
                 if subject_slug(name) and project_slug(subject_slug(name), store) not in store["forgotten"]:
                     current["assigned"][answer["id"]] = name
                     assigned += 1
@@ -3964,7 +4002,10 @@ def subject_view(name: str) -> dict:
             "items": items[:SUBJECT_ITEMS], "sources": sources[:SOURCE_LIMIT],
             "type": project.get("type"), "key_apps": key_apps(slug, store),
             "own_key": isinstance(project.get("key"), list),
-            "types": [{"name": n, "key": t["key"]} for n, t in sorted(store["types"].items())]}
+            "types": [{"name": n, "key": t["key"]} for n, t in sorted(store["types"].items())],
+            "area": project.get("area") if project.get("area") in store["areas"] else None,
+            "stage": project.get("stage"),
+            "areas": [{"slug": slug, "name": a["name"], "stages": a["stages"]} for slug, a in store["areas"].items()]}
 
 
 # Projects: the subjects the owner shapes. Hermit keeps one list across every bot, with Focus, Quiet and
@@ -3981,8 +4022,12 @@ def load_projects() -> dict:
                 if isinstance(value, dict) and subject_slug(slug) == slug}
     types = {str(name)[:40]: {"key": [k for k in value.get("key") or [] if k in SOURCE_KINDS]}
              for name, value in (saved.get("types") or {}).items() if isinstance(value, dict) and str(name).strip()}
+    areas = {slug: clean_area(value) for slug, value in (saved.get("areas") or {}).items()
+             if isinstance(value, dict) and subject_slug(slug) == slug and value.get("name")}
     return {"projects": projects, "forgotten": [s for s in saved.get("forgotten") or [] if isinstance(s, str)],
-            "types": types}
+            "types": types, "areas": areas,
+            "suggestions": [x for x in saved.get("suggestions") or [] if isinstance(x, dict) and x.get("id")],
+            "declined": [x for x in saved.get("declined") or [] if isinstance(x, str)][-500:]}
 
 
 # The apps a project's sources can come from. Which of them hold what matters depends on the work: a deal
@@ -4041,17 +4086,22 @@ def projects_view() -> dict:
     store = load_projects()
     found: dict[str, dict] = {}
     state, waiting = load_inbox(), {}
+    sorted_areas = load_card_projects()["areas"]
     for profile, session_id, row_id, card, stamp in subject_cards(time.time() - SUBJECT_DAYS * 86400):
         slug = project_slug(subject_slug(card.get("subject")), store)
         entry = found.setdefault(slug, {"name": " ".join(str(card.get("subject")).split())[:60], "cards": 0,
                                         "waiting": 0, "bots": set(), "at": 0.0, "apps": [], "latest": None,
-                                        "next": None})
+                                        "next": None, "titles": [], "areas": collections.Counter()})
         entry["cards"] += 1
+        if len(entry["titles"]) < 3 and str(card.get("title") or "")[:120] not in entry["titles"]:
+            entry["titles"].append(str(card.get("title") or "")[:120])
+        if (where := sorted_areas.get(card_key(profile, row_id))):
+            entry["areas"][where] += 1
         entry["bots"].add(profile)
         entry["at"] = max(entry["at"], stamp)
         title = str(card.get("title") or "")[:120]
-        # Newest first, so the first seen is the latest.
-        if entry["latest"] is None and title:
+        # Each bot's cards come newest first, but bots one after another, so compare times.
+        if title and (entry["latest"] is None or stamp > entry["latest"]["at"]):
             entry["latest"] = {"title": title, "at": stamp, "by": profile}
         for source in card_sources(card, profile, stamp):
             app = "calendar" if source["kind"] == "event" else source["kind"]
@@ -4061,14 +4111,19 @@ def projects_view() -> dict:
             waiting[(profile, session_id)] = waiting_cards(profile, session_id, state)
         if row_id in waiting[(profile, session_id)]:
             entry["waiting"] += 1
-            if entry["next"] is None and title:
+            if title and (entry["next"] is None or stamp > entry["next"]["at"]):
                 entry["next"] = {"title": title, "at": stamp, "by": profile}
-    result = []
+    result, unkept = [], {}
+    with_areas = bool(store["areas"])
     for slug in set(found) | set(store["projects"]):
         if slug in store["forgotten"]:
             continue
         kept, seen = store["projects"].get(slug) or {}, found.get(slug) or {}
         if kept.get("merged"):
+            continue
+        if with_areas and not kept:
+            # With areas, cards don't make projects: a subject bots keep naming is offered instead.
+            unkept[slug] = {**seen, "area": seen["areas"].most_common(1)[0][0] if seen.get("areas") else None}
             continue
         tasks = [task for task in kanban_tasks(project_names(slug, store)) if task["status"] != "done"]
         apps = [s.get("kind") for s in kept.get("sources") or [] if isinstance(s, dict)] + seen.get("apps", [])
@@ -4077,15 +4132,25 @@ def projects_view() -> dict:
                        "state": kept.get("state", "active"), "order": kept.get("order"),
                        "cards": seen.get("cards", 0), "waiting": seen.get("waiting", 0),
                        "bots": sorted(seen.get("bots", set()) | set(kept.get("bots") or [])),
-                       "tasks": len(tasks), "at": max(seen.get("at", 0.0), float(kept.get("changed") or 0)),
+                       # With areas, its time is its newest card: tidying it isn't news.
+                       "tasks": len(tasks), "at": (seen.get("at") or float(kept.get("created") or 0)) if store["areas"]
+                       else max(seen.get("at", 0.0), float(kept.get("changed") or 0)),
                        "kept": bool(kept), "apps": apps, "next": seen.get("next"), "latest": seen.get("latest"),
                        "summary": (kept.get("summary") or {}).get("text"),
-                       "suggested_type": kept.get("suggested_type") if not kept.get("type") else None})
+                       "suggested_type": kept.get("suggested_type") if not kept.get("type") else None,
+                       "area": kept.get("area") if kept.get("area") in store["areas"] else None,
+                       "stage": kept.get("stage")})
+        if with_areas:
+            # Quiet goes by new cards, not by the owner tidying it.
+            result[-1]["state"] = effective_state(kept, seen.get("at") or float(kept.get("created") or 0), store)
     result.sort(key=lambda p: (PROJECT_STATES.index(p["state"]), p["order"] if p["order"] is not None else 1e9,
                                -p["at"]))
-    return {"projects": result, "types": [{"name": n, "key": t["key"]} for n, t in sorted(store["types"].items())],
+    view = {"projects": result, "types": [{"name": n, "key": t["key"]} for n, t in sorted(store["types"].items())],
             "sorting": bool(backfill_status.get("running")),
-            "sorted": load_card_projects().get("ran")}
+            "sorted": load_card_projects().get("ran"), "areas": [], "suggestions": []}
+    if with_areas:
+        view |= areas_view(store, result, unkept)
+    return view
 
 
 def change_project(fields: dict) -> dict:
@@ -4104,6 +4169,23 @@ def change_project(fields: dict) -> dict:
         store["forgotten"] = [s for s in store["forgotten"] if s != slug]
         if fields.get("state") in PROJECT_STATES:
             project["state"] = fields["state"]
+        if "area" in fields:
+            area = area_of(fields.get("area"), store) if fields.get("area") else None
+            if area:
+                project["area"] = area
+            else:
+                project.pop("area", None)
+        if "stage" in fields:
+            stage = " ".join(str(fields.get("stage") or "").split())[:24]
+            if stage:
+                project["stage"] = stage
+            else:
+                project.pop("stage", None)
+        if isinstance(fields.get("card"), str) and ":" in fields["card"]:
+            # A pulse item made into a project: that card is its first.
+            cards = load_card_projects()
+            cards["assigned"][fields["card"]] = project["name"]
+            write_json(CARD_PROJECTS, cards)
         if "type" in fields:
             chosen = str(fields.get("type") or "").strip()[:40]
             if chosen and chosen not in store["types"]:
@@ -4218,7 +4300,11 @@ def take_source_requests() -> None:
                     request = None
                 path.unlink(missing_ok=True)
                 changed = True
-                if isinstance(request, dict):
+                if isinstance(request, dict) and isinstance(request.get("propose"), dict):
+                    take_proposal(store, request["propose"], profile)
+                elif isinstance(request, dict) and request.get("stage") is not None:
+                    set_stage(store, request, profile)
+                elif isinstance(request, dict):
                     apply_source(store, request, profile)
         if changed:
             write_json(PROJECTS, store)
@@ -4280,7 +4366,8 @@ summary_lock = threading.Lock()
 summarizing: set[str] = set()
 SUMMARY_INSTRUCTIONS = """You write where a project stands for its owner, from the cards their assistants sent about it.
 
-Write two or three short plain sentences: where it is now, and what happens next or waits on the owner.
+Write two or three short plain sentences, looking forward: where it is now, what happens next, and who is
+waiting on whom (the owner, the other side, or a bot). Lead with what's next when something is.
 Start with the substance, never with "The <name> project is". Don't name its type. Use names and dates from
 the cards, and compare dates with today: say plainly when something is already over. No headings, no lists,
 no filler, nothing the cards don't say.
@@ -4392,6 +4479,274 @@ def mirror_projects(changes: list[tuple[str, str, bool]], bots: list[str]) -> No
                     gateway_rpc("projects.archive", at, id=slug, restore=not archived, **scope)
             except Exception as error:
                 print(f"projects: couldn't keep {profile}'s {slug} in step: {type(error).__name__}: {error}", flush=True)
+
+
+# ---- Areas: the parts of the owner's life and work, each with its own rules. An area says where its truth lives,
+# what a project is there, its stages and its bots. Projects live in an area; cards attach to them and never make
+# one. What isn't a project (a digest, a cost report) is the area's pulse. Bots propose new areas, projects and
+# changes; nothing is made without the owner's yes, unless the area lets its bots add projects. With no areas
+# yet, Projects works as it did: every subject a bot names is listed.
+
+AREA_QUIET_DAYS = 10
+AREA_STAGES = 8
+PULSE_DAYS = 14
+PULSE_ITEMS = 60
+SUGGESTION_KINDS = ("area", "project", "merge", "archive", "move")
+SUGGESTIONS_KEPT = 40
+SUGGEST_AFTER_CARDS = 3
+SUGGEST_RECENT_DAYS = 14
+SUGGESTED_SUBJECTS = 5
+
+
+def clean_area(value: dict) -> dict:
+    """An area as it's kept: plain words, known apps and bots, a few stages, and its rules."""
+    stages = [" ".join(str(x).split())[:24] for x in value.get("stages") or [] if str(x).strip()][:AREA_STAGES]
+    quiet = value.get("quiet_days")
+    return {"name": " ".join(str(value.get("name") or "").split())[:40],
+            "about": " ".join(str(value.get("about") or "").split())[:200],
+            "project_is": " ".join(str(value.get("project_is") or "").split())[:120],
+            "apps": [k for k in value.get("apps") or [] if k in SOURCE_KINDS],
+            "stages": stages, "bots": [b for b in value.get("bots") or [] if isinstance(b, str)][:8],
+            "quiet_days": quiet if isinstance(quiet, int) and not isinstance(quiet, bool) and 0 <= quiet <= 90
+            else AREA_QUIET_DAYS,
+            "bots_add": value.get("bots_add") is True,
+            "symbol": str(value.get("symbol") or "")[:40], "color": str(value.get("color") or "")[:12],
+            "order": value.get("order") if isinstance(value.get("order"), int) else None,
+            "created": value.get("created") or time.time()}
+
+
+def area_of(name, store: dict) -> str | None:
+    """An area by its name, as anyone may write it."""
+    wanted = subject_slug(name)
+    return wanted if wanted in store["areas"] else next(
+        (slug for slug, a in store["areas"].items() if subject_slug(a["name"]) == wanted), None)
+
+
+def suggestion_id(kind: str, *parts) -> str:
+    return hashlib.sha256("|".join([kind, *(subject_slug(p) for p in parts)]).encode()).hexdigest()[:12]
+
+
+def take_proposal(store: dict, raw: dict, by: str) -> None:
+    """A bot's proposal: a new area or project, or a merge, archive or move. Kept for the owner to answer, unless
+    it was turned down before, or the area lets its bots add projects."""
+    kind = raw.get("kind")
+    name = " ".join(str(raw.get("name") or "").split())[:60]
+    if kind not in SUGGESTION_KINDS or not subject_slug(name):
+        return
+    area = area_of(raw.get("area"), store) if raw.get("area") else None
+    into = " ".join(str(raw.get("into") or "").split())[:60]
+    if kind == "merge" and not subject_slug(into):
+        return
+    if kind == "move" and not area:
+        return
+    found = [" ".join(str(x).split())[:120] for x in raw.get("found") or [] if str(x).strip()][:5]
+    key = suggestion_id(kind, name, into or area or "")
+    if key in store["declined"]:
+        return
+    if kind == "project" and area and store["areas"][area]["bots_add"] \
+            and project_slug(subject_slug(name), store) not in store["projects"]:
+        store["projects"][subject_slug(name)] = {"name": name, "state": "active", "area": area,
+                                                 "created": time.time(), "changed": time.time(), "by": by}
+        return
+    entry = {"id": key, "kind": kind, "name": name, "by": by, "at": time.time(),
+             "why": " ".join(str(raw.get("why") or "").split())[:240], "found": found}
+    if area:
+        entry["area"] = area
+    if into:
+        entry["into"] = into
+    if kind == "area":
+        entry["about"] = " ".join(str(raw.get("about") or "").split())[:200]
+        entry["apps"] = [k for k in raw.get("apps") or [] if k in SOURCE_KINDS]
+    store["suggestions"] = [x for x in store["suggestions"] if x["id"] != key][-(SUGGESTIONS_KEPT - 1):] + [entry]
+
+
+def set_stage(store: dict, request: dict, by: str) -> None:
+    """A bot keeps a project's stage as its source says, such as a CRM row's."""
+    slug = project_slug(subject_slug(request.get("project")), store)
+    project = store["projects"].get(slug)
+    if not project or project.get("merged"):
+        return
+    stage = " ".join(str(request.get("stage") or "").split())[:24]
+    if stage:
+        project["stage"] = stage
+    else:
+        project.pop("stage", None)
+    project["changed"] = time.time()
+    if request.get("closed") is True and project.get("state") != "archived":
+        # Closed in its source: offered for archiving rather than done behind the owner's back.
+        take_proposal(store, {"kind": "archive", "name": project["name"], "why": f"Closed in its source ({stage or 'done'})"}, by)
+
+
+def effective_state(project: dict, at: float, store: dict) -> str:
+    """Active turns Quiet by itself after the area's quiet days without anything new."""
+    state = project.get("state", "active")
+    area = store["areas"].get(project.get("area") or "")
+    days = area["quiet_days"] if area else 0
+    if state == "active" and days and at and time.time() - at > days * 86400:
+        return "quiet"
+    return state
+
+
+def card_area(profile: str, row_id: str, card: dict, saved: dict, store: dict) -> tuple[str | None, str | None]:
+    """The kept project a card belongs to, if any, and its area."""
+    name = card.get("subject") or saved["assigned"].get(card_key(profile, row_id))
+    slug = project_slug(subject_slug(name), store) if subject_slug(name) else ""
+    project = store["projects"].get(slug)
+    if project and not project.get("merged") and slug not in store["forgotten"]:
+        return slug, project.get("area")
+    return None, saved["areas"].get(card_key(profile, row_id))
+
+
+def pulse_items(area: str, store: dict, limit: int = PULSE_ITEMS) -> list[dict]:
+    """An area's stream: its cards from the last two weeks that belong to no project, newest first."""
+    saved, state, waiting, items, same = load_card_projects(), load_inbox(), {}, [], {}
+    # Newest first across every bot: each bot's cards come newest first, but one bot after another.
+    every = sorted(recent_cards(time.time() - PULSE_DAYS * 86400), key=lambda row: -row[4])
+    for profile, session_id, row_id, card, stamp in every:
+        project, where = card_area(profile, row_id, card, saved, store)
+        if project or where != area:
+            continue
+        title = str(card.get("title") or "")[:200]
+        waits = row_id in session_waiting(waiting, profile, session_id, state)
+        if title and (profile, title) in same:
+            # The same card again, such as a daily digest: once, with how many times.
+            entry = same[(profile, title)]
+            entry["count"] += 1
+            entry["waiting"] = entry["waiting"] or waits
+            continue
+        entry = {"kind": "card", "profile": profile, "session": session_id, "message": row_id,
+                 "key": card_key(profile, row_id), "title": title, "app": card.get("app"),
+                 "status": card.get("status"), "at": stamp, "waiting": waits, "count": 1}
+        same[(profile, title)] = entry
+        items.append(entry)
+        if len(items) >= limit:
+            break
+    return items
+
+
+def area_suggestions(store: dict, unkept: dict) -> list[dict]:
+    """What waits on the owner's yes: bots' proposals, and subjects bots keep naming that aren't projects."""
+    listed = [dict(x) for x in store["suggestions"] if x["id"] not in store["declined"]]
+    offered = 0
+    for slug, seen in sorted(unkept.items(), key=lambda kv: -kv[1]["cards"]):
+        key = suggestion_id("project", seen["name"], "")
+        if seen["cards"] < SUGGEST_AFTER_CARDS or key in store["declined"] or any(x["id"] == key for x in listed) \
+                or time.time() - float(seen.get("at") or 0) > SUGGEST_RECENT_DAYS * 86400 \
+                or offered >= SUGGESTED_SUBJECTS:
+            continue
+        offered += 1
+        entry = {"id": key, "kind": "project", "name": seen["name"], "by": sorted(seen["bots"])[0] if seen["bots"] else "",
+                 "at": seen["at"], "why": f"{seen['cards']} cards name it", "found": seen["titles"][:3]}
+        if seen.get("area"):
+            entry["area"] = seen["area"]
+        listed.append(entry)
+    return sorted(listed, key=lambda x: -float(x.get("at") or 0))[:SUGGESTIONS_KEPT]
+
+
+def areas_view(store: dict, projects: list[dict], unkept: dict) -> dict:
+    """Each area with its projects' counts and a one-line pulse, and what waits on the owner's yes."""
+    areas = []
+    for slug, area in store["areas"].items():
+        mine = [p for p in projects if p.get("area") == slug]
+        pulse = pulse_items(slug, store, limit=20)
+        line = pulse[0]["title"] if pulse else None
+        areas.append({"slug": slug, **{k: v for k, v in area.items() if k != "created"},
+                      "projects": len([p for p in mine if p["state"] != "archived"]),
+                      "waiting": sum(p["waiting"] for p in mine) + sum(1 for i in pulse if i["waiting"]),
+                      "pulse": {"line": line, "waiting": sum(1 for i in pulse if i["waiting"]),
+                                "items": len(pulse), "at": pulse[0]["at"] if pulse else None}})
+    areas.sort(key=lambda a: (a["order"] if a["order"] is not None else 1e9, a["name"].lower()))
+    return {"areas": areas, "suggestions": area_suggestions(store, unkept)}
+
+
+def area_view(name: str) -> dict:
+    """One area: its rules, its projects and its pulse."""
+    if not integration_on("subjects"):
+        return {"area": None}
+    view = projects_view()
+    store = load_projects()
+    slug = area_of(name, store)
+    if not slug:
+        return {"area": None}
+    area = next(a for a in view.get("areas") or [] if a["slug"] == slug)
+    return {"area": area, "projects": [p for p in view["projects"] if p.get("area") == slug],
+            "pulse": pulse_items(slug, store), "suggestions": [x for x in view.get("suggestions") or []
+                                                                if x.get("area") == slug]}
+
+
+def change_area(fields: dict) -> None:
+    """Makes, changes, orders or removes an area. Removing one leaves its projects, just not in any area."""
+    name = " ".join(str(fields.get("name") or "").split())[:40]
+    if not subject_slug(name):
+        raise VoiceError("An area needs a name.")
+    with projects_lock:
+        store = load_projects()
+        slug = area_of(name, store) or subject_slug(name)
+        if fields.get("remove"):
+            store["areas"].pop(slug, None)
+            for project in store["projects"].values():
+                if project.get("area") == slug:
+                    project.pop("area", None)
+            write_json(PROJECTS, store)
+            return
+        current = store["areas"].get(slug) or {"name": name}
+        updated = {**current, **{k: fields[k] for k in ("about", "project_is", "apps", "stages", "bots", "quiet_days",
+                                                        "bots_add", "symbol", "color", "order") if k in fields}}
+        if (renamed := " ".join(str(fields.get("rename") or "").split())[:40]) and subject_slug(renamed):
+            updated["name"] = renamed
+            if subject_slug(renamed) != slug:
+                store["areas"].pop(slug, None)
+                for project in store["projects"].values():
+                    if project.get("area") == slug:
+                        project["area"] = subject_slug(renamed)
+                slug = subject_slug(renamed)
+        store["areas"][slug] = clean_area(updated)
+        if isinstance(fields.get("order"), list):
+            for index, other in enumerate(area_of(o, store) for o in fields["order"]):
+                if other:
+                    store["areas"][other]["order"] = index
+        write_json(PROJECTS, store)
+
+
+def answer_suggestion(fields: dict) -> None:
+    """Yes or no to a proposal. Yes may come with a new name, or another project to merge into."""
+    key = str(fields.get("suggestion") or "")
+    with projects_lock:
+        store = load_projects()
+    view = projects_view()
+    found = next((x for x in view.get("suggestions") or [] if x["id"] == key), None)
+    if not found:
+        raise VoiceError("That suggestion has already been answered.")
+    with projects_lock:
+        store = load_projects()
+        store["suggestions"] = [x for x in store["suggestions"] if x["id"] != key]
+        if fields.get("answer") != "accept":
+            store["declined"] = (store["declined"] + [key])[-500:]
+            write_json(PROJECTS, store)
+            return
+        write_json(PROJECTS, store)
+    name = " ".join(str(fields.get("rename") or found["name"]).split())[:60]
+    if found["kind"] == "area":
+        change_area({"name": name, "about": found.get("about") or "", "apps": found.get("apps") or [],
+                     "bots": [found["by"]] if found.get("by") else []})
+        return
+    if found["kind"] == "project" and fields.get("into"):
+        change_project({"name": found["name"], "merge_into": fields["into"]})
+        return
+    if found["kind"] == "project":
+        change = {"name": found["name"], "state": "active"}
+        if name != found["name"]:
+            change["rename"] = name
+        area = fields.get("area") or found.get("area")
+        if area:
+            change["area"] = area
+        change_project(change)
+    elif found["kind"] == "merge":
+        change_project({"name": found["name"], "merge_into": fields.get("into") or found["into"]})
+    elif found["kind"] == "archive":
+        change_project({"name": found["name"], "state": "archived"})
+    elif found["kind"] == "move":
+        change_project({"name": found["name"], "area": found["area"]})
 
 
 def session_waiting(cache: dict, profile: str, session_id: str, state: dict) -> set[str]:
@@ -9559,6 +9914,10 @@ class Handler(BaseHTTPRequestHandler):
             # Cards that came in without a project are sorted now and then, while someone is looking.
             start_backfill()
             return self.json(200, projects_view())
+        if url.path == "/area":
+            if not authorized(header):
+                return self.json(401, {"error": "unauthorized"})
+            return self.json(200, area_view((query.get("name") or [""])[0]))
         if url.path == "/models/configured":
             if not authorized(header):
                 return self.json(401, {"error": "unauthorized"})
@@ -10318,6 +10677,10 @@ class Handler(BaseHTTPRequestHandler):
             if fields.get("sort"):
                 started = start_backfill(pressed=True)
                 return self.json(200, projects_view() | {"sorting": started or bool(backfill_status.get("running"))})
+            if isinstance(fields.get("area_change"), dict):
+                return self.guarded(lambda: (change_area(fields["area_change"]), projects_view())[1])
+            if fields.get("suggestion"):
+                return self.guarded(lambda: (answer_suggestion(fields), projects_view())[1])
             return self.guarded(lambda: change_project(fields))
         if path.startswith("/tidings"):
             data = self.body()

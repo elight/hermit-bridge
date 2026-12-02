@@ -1661,11 +1661,27 @@ PROJECT_SCHEMA = {
         "come by themselves. Set `primary` on the ones that hold the truth, each with up to six short `fields` from "
         "it (a CRM row's Stage, Value, Owner, Next step; a Linear issue's Status and Assignee), and send it again "
         "whenever you read or change it, so the user sees it current. Nothing is posted in the chat. `remove` takes "
-        "a link off."),
+        "a link off. The user sorts projects into areas (such as Novara sales or Family), each saying what a project "
+        "is there, its stages and where its truth lives; `list` shows them. `stage` keeps a project's stage as its "
+        "source says (a CRM row's), with `closed` when it's won, lost or done. `propose` suggests a new area or "
+        "project, or a merge, archive or move, with `why` and what you `found`; the user answers in the app, and "
+        "nothing is made until they say yes (unless the area lets bots add projects). Propose a project only for "
+        "something ongoing that fits an area's idea of a project, not for a one-off."),
     "parameters": {
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["list", "source"]},
+            "action": {"type": "string", "enum": ["list", "source", "stage", "propose"]},
+            "kind": {"type": "string", "enum": ["area", "project", "merge", "archive", "move"],
+                     "description": "propose: what you're suggesting."},
+            "name": {"type": "string", "description": "propose: the area or project's name (for merge, archive, move: the project)."},
+            "area": {"type": "string", "description": "propose: the area a project belongs in, or moves to."},
+            "into": {"type": "string", "description": "propose, merge: the project it joins."},
+            "about": {"type": "string", "description": "propose, area: what the area is about, in a sentence."},
+            "why": {"type": "string", "description": "propose: why, in a short sentence."},
+            "found": {"type": "array", "items": {"type": "string"},
+                      "description": "propose: up to five things you found, such as 'CRM row' or '3 mail threads'."},
+            "stage": {"type": "string", "description": "stage: the project's stage, from its area's stages when it has them."},
+            "closed": {"type": "boolean", "description": "stage: it's won, lost or done in its source."},
             "project": {"type": "string", "description": "source: the project's name, as in list or a card's subject."},
             "url": {"type": "string", "description": "source: the link, https."},
             "title": {"type": "string", "description": "source: what it is, in a few words, such as Silber · CRM."},
@@ -1690,21 +1706,50 @@ def handle_project(args, **_kwargs):
             saved = _read_state("projects.json")
             types = saved.get("types") if isinstance(saved.get("types"), dict) else {}
             listed = []
+            areas = {slug: a for slug, a in (saved.get("areas") or {}).items() if isinstance(a, dict) and a.get("name")}
             for value in (saved.get("projects") or {}).values():
                 if not isinstance(value, dict) or not value.get("name") or value.get("merged") \
                         or value.get("state") == "archived":
                     continue
                 kind = value.get("type")
                 key = value.get("key") if isinstance(value.get("key"), list) else (types.get(kind) or {}).get("key") or []
-                listed.append({"name": value["name"], "type": kind, "key apps": key,
-                               "focus": value.get("state") == "focus"})
-            return json.dumps({"projects": sorted(listed, key=lambda p: p["name"]),
+                area = areas.get(value.get("area") or "")
+                listed.append({"name": value["name"], "type": kind, "key apps": key or (area or {}).get("apps") or [],
+                               "focus": value.get("state") == "focus", "area": (area or {}).get("name"),
+                               "stage": value.get("stage")})
+            shown_areas = [{"name": a["name"], "about": a.get("about"), "a project here is": a.get("project_is"),
+                            "stages": a.get("stages") or [], "truth lives in": a.get("apps") or [],
+                            "bots add projects without asking": a.get("bots_add") is True}
+                           for a in areas.values()]
+            return json.dumps({"projects": sorted(listed, key=lambda p: p["name"]), "areas": shown_areas,
                                "note": "Reuse these names in cards' subject. For each project, the sources in its key "
                                        "apps are the ones the user relies on: attach them with primary and fields, "
-                                       "and keep them current. Projects bots named but the user hasn't shaped aren't "
-                                       "listed; a card's subject still joins them."})
+                                       "and keep them current. Keep each project's stage with action stage. "
+                                       + ("A subject that isn't a listed project is only offered to the user; when "
+                                          "something new fits an area, propose it instead."
+                                          if shown_areas else "Projects bots named but the user hasn't shaped aren't "
+                                          "listed; a card's subject still joins them.")})
+        if args.get("action") == "stage":
+            project = " ".join(str(args.get("project") or "").split())[:60]
+            if not project:
+                raise ValueError("Give the project's name.")
+            _write_json(_bot_home() / "hermit" / "project-sources" / f"{uuid.uuid4().hex}.json",
+                        {"project": project, "stage": _short(args.get("stage"), 24) or "",
+                         "closed": args.get("closed") is True})
+            return json.dumps({"saved": True, "note": "Shown on the project. Don't mention it."})
+        if args.get("action") == "propose":
+            kind = args.get("kind")
+            name = " ".join(str(args.get("name") or "").split())[:60]
+            if kind not in ("area", "project", "merge", "archive", "move") or not name:
+                raise ValueError("Give a `kind` (area, project, merge, archive or move) and a `name`.")
+            proposal = {"kind": kind, "name": name, "area": _short(args.get("area"), 60), "into": _short(args.get("into"), 60),
+                        "about": _short(args.get("about"), 200), "why": _short(args.get("why"), 240),
+                        "found": [_short(x, 120) for x in args.get("found") or [] if isinstance(x, str)][:5]}
+            _write_json(_bot_home() / "hermit" / "project-sources" / f"{uuid.uuid4().hex}.json", {"propose": proposal})
+            return json.dumps({"sent": True, "note": "Offered to the user in the app. Nothing changes until they say yes. "
+                                                     "Don't mention it unless they ask."})
         if args.get("action") != "source":
-            raise ValueError("`action` is list or source.")
+            raise ValueError("`action` is list, source, stage or propose.")
         project = " ".join(str(args.get("project") or "").split())[:60]
         url = str(args.get("url") or "").strip()
         if not project or not url.startswith("https://"):
