@@ -142,9 +142,9 @@ SIGNALS_STATE = STATE / "signals.json"
 MAC_INTEGRATIONS = ("messagesRead", "notes")
 # Switches an app that doesn't know them yet leaves as they were, so an older copy can't turn one off.
 KEPT_INTEGRATIONS = ("recaps", "macCalls", "macDictation", "dictationTidy", "terminal", "cardActions", "botBrowser",
-                     "subjects")
+                     "subjects", "cardHelpers")
 # Switches that are on until someone turns them off.
-ON_UNLESS_OFF = ("macCalls", "macDictation", "dictationTidy")
+ON_UNLESS_OFF = ("macCalls", "macDictation", "dictationTidy", "cardHelpers")
 # Works for anyone. Rules for your own workspaces go in links.json.
 BASE_LINK_RULES = [{"pattern": r"\b([\w.-]+/[\w.-]+)#(\d+)\b", "url": "https://github.com/$1/issues/$2"}]
 WORKING_SECONDS = 180
@@ -3177,8 +3177,11 @@ End your answer with one line of JSON and nothing after it:
 {{"result": "what happened, under 70 characters, such as Reply drafted to Ayush", "link": "an https link to what you made or changed, or empty", "needs_you": "what is left for the user, or empty"}}"""
 
 
-def solo_card_action(profile: str, session_id: str, card_id: str, label: str) -> tuple[dict, dict] | None:
-    """The card and its solo button, from the bot's own history, or None when that isn't a solo button there."""
+def solo_card_action(profile: str, session_id: str, card_id: str, label: str,
+                     helper: bool = False) -> tuple[dict, dict] | None:
+    """The card and its solo button, from the bot's own history, or None when that isn't a solo button there.
+    With `helper`, the app chose to run a plain button apart while the bot was busy: any button with a message
+    counts, unless the bot pinned it to its chat (`solo: false`)."""
     database = homes()[profile] / "state.db"
     if not str(card_id).isdigit() or not database.exists():
         return None
@@ -3190,7 +3193,9 @@ def solo_card_action(profile: str, session_id: str, card_id: str, label: str) ->
     except (sqlite3.Error, ValueError, AttributeError, TypeError):
         return None
     for action in (card or {}).get("actions") or []:
-        if isinstance(action, dict) and action.get("label") == label and action.get("solo") is True and action.get("message"):
+        if not (isinstance(action, dict) and action.get("label") == label and action.get("message")) or action.get("call"):
+            continue
+        if action.get("solo") is True or (helper and action.get("solo") is not False):
             return card, action
     return None
 
@@ -3266,9 +3271,12 @@ def solo_message(message: str, inputs) -> str:
     return re.sub(r"\{\{\s*input\.([A-Za-z0-9_-]{1,40})\s*\}\}", value, message)
 
 
-def start_solo(profile: str, session_id: str, card_id: str, label: str, run=subprocess.run, inputs=None) -> dict:
+def start_solo(profile: str, session_id: str, card_id: str, label: str, run=subprocess.run, inputs=None,
+               helper: bool = False) -> dict:
     """Starts a tapped solo button, or returns the run already going for it. Raises KeyError if it isn't one."""
-    found = solo_card_action(profile, session_id, card_id, label)
+    if helper and not integration_on("cardHelpers"):
+        raise KeyError(label)
+    found = solo_card_action(profile, session_id, card_id, label, helper=helper)
     if not found:
         raise KeyError(label)
     card, action = found
@@ -3281,7 +3289,9 @@ def start_solo(profile: str, session_id: str, card_id: str, label: str, run=subp
                     and job["status"] in ("queued", "working"):
                 return solo_view(job)
         job = {"id": uuid.uuid4().hex[:12], "profile": profile, "session": session_id, "card": str(card_id),
-               "label": label, "title": card.get("title") or "", "about": clipped(str(action.get("about") or ""), 120),
+               "label": label, "title": card.get("title") or "",
+               # Taps about the same thing take turns: the bot's own word for it, else the card's project.
+               "about": clipped(str(action.get("about") or card.get("subject") or ""), 120),
                "status": "queued", "tapped": now, "message": solo_message(action["message"], inputs)}
         solo_jobs[job["id"]] = job
         timer = solo_summary_timers.pop(session_id, None)
@@ -9838,7 +9848,8 @@ class Handler(BaseHTTPRequestHandler):
                 if profile not in homes():
                     raise KeyError(profile)
                 job = start_solo(profile, str(fields.get("session") or ""), str(fields.get("card") or ""),
-                                 str(fields.get("label") or ""), inputs=fields.get("inputs"))
+                                 str(fields.get("label") or ""), inputs=fields.get("inputs"),
+                                 helper=fields.get("helper") is True)
             except (KeyError, ValueError, AttributeError, TypeError):
                 return self.json(404, {"error": {"message": "That button can't run on its own."}})
             return self.json(200, {"job": job})
