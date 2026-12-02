@@ -431,8 +431,12 @@ def build_card(args):
             raise ValueError(f"action label {raw['label']!r} is too long: use one or two words")
         action = {"label": _text(raw["label"]), "style": raw.get("style") if raw.get("style") in ("primary", "option") else "secondary"}
         message, link, call = _text(raw.get("message")), _https(raw.get("url")), build_call(raw)
+        if raw.get("url") and not link:
+            raise ValueError(f"action {action['label']!r} needs an https url")
         if not message and not link and not call:
-            raise ValueError(f"action {action['label']!r} needs a message, an https url, or a connector tool to call")
+            # A button with only a label answers with its label, as "Discard" means discard. Refusing it once made
+            # a bot leave every button off its drafts, so they couldn't be sent and never waited on the owner.
+            message = action["label"]
         if message:
             action["message"] = message
         if link:
@@ -448,6 +452,10 @@ def build_card(args):
         actions.append(action)
     if len({a["style"] == "option" for a in actions}) > 1:
         raise ValueError("use option actions or buttons on a card, not both")
+    if not actions and str(card.get("app") or "").lower() in ("mail", "email", "gmail") \
+            and any(f["label"].lower() == "to" for f in fields):
+        # A draft addressed to someone is there to be sent: it gets the Send the app sends it with.
+        actions.append({"label": "Send", "style": "primary", "message": "Send it"})
     if actions:
         card["actions"] = actions
     if (blocks := build_blocks(args.get("blocks"))):
