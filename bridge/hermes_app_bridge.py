@@ -3650,6 +3650,39 @@ def gmail_ref(card: dict) -> tuple[str, str] | None:
     return None
 
 
+# What a mail notice is about, read from Gmail itself: a card saying "Megan wrote back" said nothing of what she
+# wrote. Who, the subject, its first lines, and whether the owner has answered since.
+MAIL_PREVIEW_SECONDS = 600
+mail_previews: dict[tuple[str, str], tuple[float, dict]] = {}
+
+
+def mail_message(account: str, message: str, now: float | None = None) -> dict:
+    now = now or time.time()
+    if not re.fullmatch(r"[0-9a-f]{16}", message or "") or account not in {a["email"] for a in mail_accounts()}:
+        raise VoiceError("Which message?")
+    kept = mail_previews.get((account, message))
+    if kept and now - kept[0] < MAIL_PREVIEW_SECONDS:
+        return kept[1]
+    done = run_gog(["gmail", "get", message, "--account", account, "--format", "metadata"], timeout=30)
+    if done.returncode != 0:
+        raise VoiceError("Gmail didn't answer.")
+    data = json.loads(done.stdout)
+    headers, body = data.get("headers") or {}, data.get("message") or {}
+    sender = str(headers.get("from") or "")
+    name = re.sub(r"\s*<[^>]*>\s*$", "", sender).strip().strip('"') or sender
+    preview = {"from": name[:80], "address": (EMAIL.findall(sender) or [""])[0][:120],
+               "subject": str(headers.get("subject") or "")[:200],
+               "says": html.unescape(str(body.get("snippet") or ""))[:300],
+               "at": int(body.get("internalDate") or 0) / 1000}
+    thread = str(body.get("threadId") or "")
+    if thread:
+        newest = thread_read(account, thread, {})["newest"]
+        if newest and newest["sent"] and newest["at"] > preview["at"]:
+            preview["replied"] = newest["at"]  # the owner wrote since
+    mail_previews[(account, message)] = (now, preview)
+    return preview
+
+
 def draft_to(card: dict) -> str | None:
     """The one address a mail draft card is to."""
     if str(card.get("app") or "").lower() not in ("mail", "email", "gmail"):
@@ -10670,6 +10703,11 @@ class Handler(BaseHTTPRequestHandler):
             if not authorized(header):
                 return self.json(401, {"error": "unauthorized"})
             return self.json(200, {"rules": link_rules()})
+        if url.path == "/mail/message":
+            if not authorized(header):
+                return self.json(401, {"error": "unauthorized"})
+            asked = urllib.parse.parse_qs(url.query)
+            return self.guarded(lambda: mail_message((asked.get("account") or [""])[0], (asked.get("id") or [""])[0]))
         if url.path == "/mail/accounts":
             if not authorized(header):
                 return self.json(401, {"error": "unauthorized"})
