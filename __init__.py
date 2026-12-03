@@ -1661,7 +1661,7 @@ PROJECT_SCHEMA = {
         "come by themselves. Set `primary` on the ones that hold the truth, each with up to six short `fields` from "
         "it (a CRM row's Stage, Value, Owner, Next step; a Linear issue's Status and Assignee), and send it again "
         "whenever you read or change it, so the user sees it current. Nothing is posted in the chat. `remove` takes "
-        "a link off. The user sorts projects into areas (such as Novara sales or Family), each saying what a project "
+        "a link off. The user sorts projects into areas (such as Sales or Family), each saying what a project "
         "is there, its stages and where its truth lives; `list` shows them. When an area names a record (such as "
         "Notion CRM), each project's stage and dates come only from its row there: attach the row with `source`, "
         "`primary`, `title` set to the record's name and the row's fields exactly as they are, whenever you read "
@@ -1687,7 +1687,7 @@ PROJECT_SCHEMA = {
             "closed": {"type": "boolean", "description": "stage: it's won, lost or done in its source."},
             "project": {"type": "string", "description": "source: the project's name, as in list or a card's subject."},
             "url": {"type": "string", "description": "source: the link, https."},
-            "title": {"type": "string", "description": "source: what it is, in a few words, such as Silber · CRM."},
+            "title": {"type": "string", "description": "source: what it is, in a few words, such as Acme deal · CRM."},
             "primary": {"type": "boolean", "description": "source: this one holds part of the project's truth, shown with its fields."},
             "fields": {"type": "array", "description": "source, with primary: up to six {label, value}.",
                        "items": {"type": "object", "properties": {"label": {"type": "string"},

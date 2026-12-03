@@ -4167,7 +4167,7 @@ backfill_status: dict = {"running": False}
 BACKFILL_INSTRUCTIONS = """You sort an assistant's cards into the owner's ongoing projects.
 
 A project is something ongoing that several cards are about: a deal, a trip, a hire, an incident, a
-renovation, a launch. Name a project in two to four plain words, such as "Silber deal" or "Tokyo trip".
+renovation, a launch. Name a project in two to four plain words, such as "Acme deal" or "Tokyo trip".
 Use one of the existing project names whenever a card is about it, word for word. Make a new project only
 when at least two cards in this batch, or a card and an existing project, are about the same ongoing thing.
 A one-off card, such as a weather note, a single reminder or a daily brief, gets no project.
