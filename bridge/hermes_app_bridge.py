@@ -3334,7 +3334,24 @@ def run_solo(job: dict, card: dict, action: dict, run=subprocess.run) -> None:
               seconds=round(job["settled"] - job["tapped"], 1), waited=round((job.get("started") or job["tapped"]) - job["tapped"], 1))
     if job.get("side"):  # the short session's work is done; keep it, out of sight
         profile_api(job["profile"], "PATCH", f"/api/sessions/{job['side']}", {"archived": True})
+    settle_solo(job)
     schedule_solo_summary(job["profile"], job["session"])
+
+
+def settle_solo(job: dict, send=None) -> None:
+    """A run that's over: its card shows what was done, in its own chat too, and when something is left for the
+    owner, or it didn't work, the phone says so, so it can be finished."""
+    if job["status"] == "done":
+        inbox_close(job["profile"], job["session"], job["card"], "answered", job["label"])
+    needs = job.get("needs_you") if job["status"] == "done" else None
+    if not needs and job["status"] != "failed":
+        return
+    words = f"Needs you: {needs}" if needs else f"Didn't work: {job.get('problem') or 'it stopped'}"
+    try:
+        (send or push)(job["profile"], words, {"session": job["session"], "card": job["card"]}, "hermit.reply",
+                       title=f"{job['label']} · {clipped(job.get('title') or '', 50)}".strip(" ·"))
+    except Exception as error:  # a push that can't go out leaves the card showing it
+        print(f"solo push: {type(error).__name__}", flush=True)
 
 
 def schedule_solo_summary(profile: str, session_id: str, quiet: float = SOLO_SUMMARY_QUIET) -> None:
@@ -5741,15 +5758,32 @@ def inbox_mark(profile: str, session_id: str, unread: bool) -> None:
 INBOX_CLOSED_KEPT = 1000
 
 
-def inbox_close(profile: str, session_id: str, card: str, how: str) -> None:
-    """You answered or dismissed a card in the app, so it stops waiting everywhere."""
+def inbox_close(profile: str, session_id: str, card: str, how: str, label: str | None = None) -> None:
+    """You answered or dismissed a card in the app, so it stops waiting everywhere. With what was chosen, the card
+    shows it in its own chat too, answered from a project page or another device."""
     with inbox_lock:
         state = load_inbox()
-        closed = {**state.get("closed", {}), f"{inbox_key(profile, session_id)}:{card}": how}
+        key = f"{inbox_key(profile, session_id)}:{card}"
+        closed = {**state.get("closed", {}), key: how}
         # A card stops waiting after a week anyway, so only the latest closings matter. Without a cap this
         # grew by one with every card closed, and every inbox poll read through all of it for each chat.
         closed = dict(list(closed.items())[-INBOX_CLOSED_KEPT:])
-        write_json(INBOX, {**state, "closed": closed})
+        answers = state.get("answers") if isinstance(state.get("answers"), dict) else {}
+        if label or how == "dismissed":
+            answers = dict(list({**answers, key: (label or "Not needed")[:60]}.items())[-INBOX_CLOSED_KEPT:])
+        write_json(INBOX, {**state, "closed": closed, "answers": answers})
+
+
+def card_answers(profile: str, session_id: str) -> dict:
+    """What was chosen on each answered card of a chat, wherever it was answered."""
+    prefix = f"{inbox_key(profile, session_id)}:"
+    state = load_inbox()
+    answers = state.get("answers") if isinstance(state.get("answers"), dict) else {}
+    found = {k[len(prefix):]: v for k, v in answers.items() if k.startswith(prefix)}
+    for key, how in (state.get("closed") or {}).items():
+        if key.startswith(prefix) and how == "dismissed":
+            found.setdefault(key[len(prefix):], "Not needed")
+    return found
 
 
 def badge_count() -> int:
@@ -10912,6 +10946,14 @@ class Handler(BaseHTTPRequestHandler):
             if not authorized(header):
                 return self.json(401, {"error": "unauthorized"})
             return self.json(200, {"kinds": card_kinds()})
+        if url.path == "/inbox/answers":
+            if not authorized(header):
+                return self.json(401, {"error": "unauthorized"})
+            asked = urllib.parse.parse_qs(url.query)
+            profile, session = (asked.get("profile") or [""])[0], (asked.get("session") or [""])[0]
+            if profile not in homes() or not session:
+                return self.json(400, {"error": {"message": "Which chat?"}})
+            return self.json(200, {"answers": card_answers(profile, session)})
         if url.path == "/cards/solo":
             if not authorized(header):
                 return self.json(401, {"error": "unauthorized"})
@@ -11049,8 +11091,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/inbox/close":
                 if not str(fields.get("card") or "").isdigit():
                     return self.json(400, {"error": {"message": "Which card?"}})
+                label = " ".join(str(fields.get("label") or "").split())[:60] or None
                 inbox_close(fields["profile"], str(fields["session"]), str(fields["card"]),
-                            "dismissed" if fields.get("dismissed") is True else "answered")
+                            "dismissed" if fields.get("dismissed") is True else "answered", label)
                 return self.json(200, {})
             inbox_mark(fields["profile"], str(fields["session"]), fields.get("unread") is True)
             self.json(200, {})
