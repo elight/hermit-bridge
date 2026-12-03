@@ -143,9 +143,9 @@ SIGNALS_STATE = STATE / "signals.json"
 MAC_INTEGRATIONS = ("messagesRead", "notes")
 # Switches an app that doesn't know them yet leaves as they were, so an older copy can't turn one off.
 KEPT_INTEGRATIONS = ("recaps", "macCalls", "macDictation", "dictationTidy", "terminal", "cardActions", "botBrowser",
-                     "subjects", "cardHelpers")
+                     "subjects", "cardHelpers", "prepareWork")
 # Switches that are on until someone turns them off.
-ON_UNLESS_OFF = ("macCalls", "macDictation", "dictationTidy", "cardHelpers")
+ON_UNLESS_OFF = ("macCalls", "macDictation", "dictationTidy", "cardHelpers", "prepareWork")
 # Works for anyone. Rules for your own workspaces go in links.json.
 BASE_LINK_RULES = [{"pattern": r"\b([\w.-]+/[\w.-]+)#(\d+)\b", "url": "https://github.com/$1/issues/$2"}]
 WORKING_SECONDS = 180
@@ -4826,6 +4826,10 @@ def write_brief(slug: str, cards: list[dict], post=None) -> None:
     brief = {"line": " ".join(str(answer.get("line") or "").split())[:300], "information": items("information", False),
              "actions": items("actions", True), "at": time.time(), "key": brief_key(cards),
              "people": people, "mail": len(mail)}
+    try:
+        prepare_actions(slug, brief, cards)
+    except Exception as error:
+        print(f"projects: nothing prepared for {slug}: {type(error).__name__}", flush=True)
     with projects_lock:
         store = load_projects()
         if slug in store["projects"]:
@@ -4834,6 +4838,79 @@ def write_brief(slug: str, cards: list[dict], post=None) -> None:
                 store["projects"][slug]["summary"] = {"text": brief["line"], "at": time.time(),
                                                       "cards": len(cards), "newest": max(c["at"] for c in cards)}
             write_json(PROJECTS, store)
+
+
+# ---- Prepared work: in an area that prepares, what's open on the owner's side is made ready to approve by the
+# project's bot, in its main chat, without sending or changing anything: a mail draft with Send, a CRM change
+# with Approve, an invite, a question. Each open item is prepared once; one already waiting as a card isn't.
+# Nothing at night, and a few a day per area at most.
+
+PREPARE_HOURS = (7, 21)
+PREPARE_PER_DAY = 10
+PREPARE_ASK = """[Note from Hermit] Prepare these for me to approve, for the project "{project}" in {area}. Send nothing, change nothing and contact no one: make each one a card I can approve with one tap, with subject "{project}".
+- A reply or a nudge: a Mail card to the person, with To, Subject and the whole body in my voice (reply_to_message_id when it answers a thread), and a Send button.
+- A CRM change: a card naming the record, each field's current value and the new one, and an Approve button whose message tells you to make exactly that change.
+- A meeting: an invite card for a time my calendar has free.
+- Anything that needs my judgment: a question card with the choices.
+If one is already done, or you can't prepare it from what you can see, say so in one short line instead of a card.
+Open items:
+{items}"""
+
+
+def prepare_key(slug: str, item: dict) -> str:
+    """An open item by what it rests on, so rewording in the next brief doesn't prepare it twice."""
+    refs = sorted(e.get("url") or f"{e.get('profile')}:{e.get('message')}" for e in item.get("evidence") or [])
+    return hashlib.sha256("|".join([slug, *refs]).encode()).hexdigest()[:16]
+
+
+def prepare_actions(slug: str, brief: dict, cards: list[dict], post=profile_api, now: float | None = None) -> int:
+    """Asks the project's bot to prepare its owner's open items. Returns how many were asked for."""
+    now = now or time.time()
+    store = load_projects()
+    project = store["projects"].get(slug) or {}
+    area = store["areas"].get(project.get("area") or "")
+    if not area or not area.get("prepares") or not integration_on("prepareWork"):
+        return 0
+    if not PREPARE_HOURS[0] <= datetime.datetime.fromtimestamp(now).hour < PREPARE_HOURS[1]:
+        return 0  # the next brief after the night picks them up
+    waiting = {e["message"] for e in cards if e.get("waiting")}
+    done = project.get("prepared") or {}
+    today = sum(1 for p in store["projects"].values() if p.get("area") == project.get("area")
+                for at in (p.get("prepared") or {}).values() if now - float(at) < 86400)
+    wanted = []
+    for item in brief.get("actions") or []:
+        if item.get("who") != "you" or prepare_key(slug, item) in done:
+            continue
+        # Already a card waiting on the owner: it's ready to approve as it is.
+        if any(e.get("kind") == "card" and e.get("message") in waiting for e in item.get("evidence") or []):
+            continue
+        wanted.append(item)
+    wanted = wanted[:max(0, PREPARE_PER_DAY - today)]
+    if not wanted:
+        return 0
+    counts = collections.Counter(e["profile"] for e in cards)
+    bots = [b for b, _ in counts.most_common() if b in (area.get("bots") or [])] or (area.get("bots") or []) \
+        or [b for b, _ in counts.most_common()]
+    profile = next((b for b in bots if b in homes()), None)
+    target = bot_chat_session(profile) if profile else None
+    if not target:
+        return 0
+    lines = "\n".join(f"- {item['text']} (from: " + "; ".join(
+        f"{e['title']}, {datetime.datetime.fromtimestamp(e['at']).strftime('%b %-d')}" for e in item["evidence"]) + ")"
+        for item in wanted)
+    status = post(profile, "POST", "/v1/runs", {"input": PREPARE_ASK.format(
+        project=project.get("name") or slug, area=area["name"], items=lines), "session_id": target})
+    if not 200 <= status < 300:
+        return 0
+    with projects_lock:
+        store = load_projects()
+        if slug in store["projects"]:
+            marks = store["projects"][slug].setdefault("prepared", {})
+            for item in wanted:
+                marks[prepare_key(slug, item)] = now
+            write_json(PROJECTS, store)
+    print(f"projects: asked {profile} to prepare {len(wanted)} for {slug}", flush=True)
+    return len(wanted)
 
 
 def brief_key(cards: list[dict]) -> str:
@@ -4947,6 +5024,8 @@ def clean_area(value: dict) -> dict:
             "quiet_days": quiet if isinstance(quiet, int) and not isinstance(quiet, bool) and 0 <= quiet <= 90
             else AREA_QUIET_DAYS,
             "bots_add": value.get("bots_add") is True,
+            # Its bots prepare what's open on the owner's side, ready to approve.
+            "prepares": value.get("prepares") is True,
             "symbol": str(value.get("symbol") or "")[:40], "color": str(value.get("color") or "")[:12],
             "order": value.get("order") if isinstance(value.get("order"), int) else None,
             "created": value.get("created") or time.time()}
@@ -5145,7 +5224,7 @@ def change_area(fields: dict) -> None:
             return
         current = store["areas"].get(slug) or {"name": name}
         updated = {**current, **{k: fields[k] for k in ("about", "project_is", "apps", "stages", "bots", "quiet_days",
-                                                        "bots_add", "symbol", "color", "order") if k in fields}}
+                                                        "bots_add", "prepares", "symbol", "color", "order") if k in fields}}
         if (renamed := " ".join(str(fields.get("rename") or "").split())[:40]) and subject_slug(renamed):
             updated["name"] = renamed
             if subject_slug(renamed) != slug:
