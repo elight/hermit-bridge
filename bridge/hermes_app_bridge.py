@@ -4180,6 +4180,8 @@ def subject_view(name: str) -> dict:
                       "status": card.get("status"), "at": stamp, "waiting": waits,
                       # A notice about mail is answered in Gmail, not chosen: it isn't a decision.
                       **({"mail": True} if gmail_ref(card) else {}),
+                      # The whole card, for what waits, so the page can show it to act on wherever it lives.
+                      **({"card": card} if waits else {}),
                       **({"settled": settled} if settled else {})})
     sources = project_sources(slug, store, cards)
     # The board is a fallback: shown only for a project with no source of truth elsewhere.
@@ -5105,8 +5107,25 @@ def area_view(name: str) -> dict:
         return {"area": None}
     area = next(a for a in view.get("areas") or [] if a["slug"] == slug)
     return {"area": area, "projects": [p for p in view["projects"] if p.get("area") == slug],
+            "waiting": area_waiting(slug, store),
             "pulse": pulse_items(slug, store), "suggestions": [x for x in view.get("suggestions") or []
                                                                 if x.get("area") == slug]}
+
+
+def area_waiting(area: str, store: dict) -> list[dict]:
+    """Every card waiting on the owner in an area, from its projects and its pulse, newest first, with the
+    project each belongs to, so the area page can show them all to swipe through."""
+    saved, state, waiting, found = load_card_projects(), load_inbox(), {}, []
+    for profile, session_id, row_id, card, stamp in recent_cards(time.time() - SUBJECT_DAYS * 86400):
+        project, where = card_area(profile, row_id, card, saved, store)
+        if (store["projects"][project].get("area") if project else where) != area:
+            continue
+        if row_id not in session_waiting(waiting, profile, session_id, state):
+            continue
+        found.append({"profile": profile, "session": session_id, "message": row_id, "at": stamp,
+                      "title": str(card.get("title") or "")[:200], "card": card,
+                      "project": store["projects"][project]["name"] if project else None})
+    return sorted(found, key=lambda x: -x["at"])[:40]
 
 
 def change_area(fields: dict) -> None:
