@@ -3302,6 +3302,11 @@ def start_solo(profile: str, session_id: str, card_id: str, label: str, run=subp
     return solo_view(job)
 
 
+SOLO_RESTARTING = re.compile(r"gateway (starting|unavailable)|starting deadline|connection refused", re.I)
+SOLO_RESTART_TRIES = 4
+SOLO_RESTART_WAIT = 20
+
+
 def run_solo(job: dict, card: dict, action: dict, run=subprocess.run) -> None:
     key = f"{job['profile']}:{(job['about'] or job['card']).lower()}"
     with solo_lock:
@@ -3316,10 +3321,20 @@ def run_solo(job: dict, card: dict, action: dict, run=subprocess.run) -> None:
             with os.fdopen(handle, "w") as file:
                 file.write(SOLO_ASK.format(title=job["title"], shown=solo_shown(card), label=job["label"],
                                            message=job["message"]))
-            done = run([hermes_binary(), "-p", job["profile"], "chat", "-Q", "--oneshot", "--query-file", str(query),
-                        "--source", "tool", "--format", "stream-json", "--max-turns", "25"],
-                       capture_output=True, text=True, timeout=SOLO_RUN_SECONDS + 60, stdin=subprocess.DEVNULL)
-            outcome = solo_outcome(done.stdout)
+            for attempt in range(SOLO_RESTART_TRIES + 1):
+                done = run([hermes_binary(), "-p", job["profile"], "chat", "-Q", "--oneshot", "--query-file", str(query),
+                            "--source", "tool", "--format", "stream-json", "--max-turns", "25"],
+                           capture_output=True, text=True, timeout=SOLO_RUN_SECONDS + 60, stdin=subprocess.DEVNULL)
+                outcome = solo_outcome(done.stdout)
+                # Hermes restarting, as it does for an update, isn't the task failing: wait for it and go again.
+                if outcome.get("ok") or not SOLO_RESTARTING.search(str(outcome.get("problem") or "")) \
+                        or attempt == SOLO_RESTART_TRIES:
+                    break
+                with solo_lock:
+                    job.update(status="queued")
+                time.sleep(SOLO_RESTART_WAIT)
+                with solo_lock:
+                    job.update(status="working")
         except subprocess.TimeoutExpired:
             outcome = {"ok": False, "problem": "It took too long, so it was stopped."}
         except OSError as error:
@@ -3740,6 +3755,34 @@ def owner_name(account: str) -> str:
     return owner_names[account]
 
 
+QUOTE_START = re.compile(r"^(On .{5,200} wrote:|-{2,} ?Original Message ?-{2,}|_{8,}|From: .+)$", re.I)
+
+
+def readable_mail(body: str) -> str:
+    """An email's own words as paragraphs: the earlier messages it quotes cut off, and lines a mail program
+    wrapped at about 72 characters joined again, keeping blank lines, lists and short lines such as a signature."""
+    lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    kept = []
+    for index, line in enumerate(lines):
+        # "On <date> <name> wrote:" is often wrapped onto a second line itself.
+        joined = (line.strip() + " " + (lines[index + 1].strip() if index + 1 < len(lines) else "")).strip()
+        if kept and (QUOTE_START.match(line.strip()) or (line.strip().startswith("On ") and
+                                                          re.search(r"wrote:\s*$", joined[:300]))):
+            break
+        if line.startswith(">"):
+            continue
+        kept.append(line.rstrip())
+    out: list[str] = []
+    for line in kept:
+        starts_item = re.match(r"^\s*([-*•]|\d+[.)])\s", line)
+        if out and out[-1] and line.strip() and not starts_item and len(out[-1]) >= 50:
+            out[-1] = out[-1] + " " + line.strip()
+        else:
+            out.append(line)
+    text = "\n".join(out)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
 def load_mail_notes() -> dict:
     return read_state(MAIL_NOTES)
 
@@ -3750,6 +3793,7 @@ def mail_note(account: str, message: str, post=None) -> dict:
     key = f"{account}:{message}"
     kept = load_mail_notes().get(key)
     if kept:
+        kept = {**kept, "body": readable_mail(kept.get("body") or "")}
         return {**preview, **kept, **({"reply": False, "why": "You replied"} if preview.get("replied") else {})}
     model = projects_model()
     if not model:
@@ -3790,7 +3834,8 @@ def mail_note(account: str, message: str, post=None) -> dict:
             for old in sorted(notes, key=lambda k: notes[k].get("at_noted") or 0)[:len(notes) - MAIL_NOTES_KEPT]:
                 notes.pop(old, None)
         write_json(MAIL_NOTES, notes)
-    return {**preview, **note, **({"reply": False, "why": "You replied"} if preview.get("replied") else {})}
+    return {**preview, **note, "body": readable_mail(note["body"]),
+            **({"reply": False, "why": "You replied"} if preview.get("replied") else {})}
 
 
 def note_waiting_mail(limit: int = 8) -> int:
