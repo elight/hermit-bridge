@@ -4458,7 +4458,8 @@ def load_projects() -> dict:
 # lives in the CRM and mail, product work in Linear. The owner names project types and picks their key apps,
 # and can choose differently for one project.
 SOURCE_KINDS = ("notion", "gmail", "linear", "drive", "calendar", "event", "reminder", "github", "slack",
-                "figma", "zoom", "meet", "web")
+                "figma", "zoom", "meet", "hubspot", "salesforce", "pipedrive", "attio", "jira", "asana", "clickup",
+                "monday", "airtable", "web")
 
 
 def key_apps(slug: str, store: dict) -> list[str]:
@@ -4679,7 +4680,11 @@ LINK_PATTERN = re.compile(r"https?://[^\s)<>\]\"']+")
 def source_kind(url: str) -> str:
     """What app a link belongs to, for its icon and wording."""
     host = (urlparse(url).hostname or "").lower()
-    for kind, hosts in (("notion", ("notion.so", "notion.site")), ("gmail", ("mail.google.com",)),
+    for kind, hosts in (("notion", ("notion.so", "notion.site", "notion.com")), ("gmail", ("mail.google.com",)),
+                        ("hubspot", ("hubspot.com",)), ("salesforce", ("salesforce.com", "force.com")),
+                        ("pipedrive", ("pipedrive.com",)), ("attio", ("attio.com",)),
+                        ("jira", ("atlassian.net", "atlassian.com")), ("asana", ("asana.com",)),
+                        ("clickup", ("clickup.com",)), ("monday", ("monday.com",)), ("airtable", ("airtable.com",)),
                         ("linear", ("linear.app",)), ("drive", ("docs.google.com", "drive.google.com", "sheets.google.com")),
                         ("calendar", ("calendar.google.com",)), ("github", ("github.com",)),
                         ("slack", ("slack.com",)), ("figma", ("figma.com",)), ("zoom", ("zoom.us",)),
@@ -5408,10 +5413,12 @@ def project_record(project: dict, area: dict | None = None) -> dict | None:
 
 
 def record_stage(record: dict | None) -> str | None:
-    for field in (record or {}).get("fields") or []:
-        if str(field.get("label") or "").strip().lower() in STAGE_LABELS and str(field.get("value") or "").strip():
-            return " ".join(str(field["value"]).split())[:24]
-    return None
+    """The row's stage, whatever its system calls it: Status, Stage, Deal Stage, Lifecycle Stage, Pipeline."""
+    fields = [f for f in (record or {}).get("fields") or [] if str(f.get("value") or "").strip()]
+    label = lambda f: str(f.get("label") or "").strip().lower()
+    found = next((f for f in fields if label(f) in STAGE_LABELS), None) \
+        or next((f for f in fields if re.search(r"\b(stage|status|pipeline)\b", label(f))), None)
+    return " ".join(str(found["value"]).split())[:24] if found else None
 
 
 def shown_stage(project: dict, store: dict) -> str | None:
