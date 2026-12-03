@@ -3799,6 +3799,10 @@ def settle_loop() -> None:
             settle_cards()
         except Exception as error:
             print(f"settle: {type(error).__name__}", flush=True)
+        try:
+            read_records_due()
+        except Exception as error:
+            print(f"records: {type(error).__name__}", flush=True)
         time.sleep(SETTLE_EVERY)
 
 
@@ -4194,6 +4198,8 @@ def subject_view(name: str) -> dict:
                           "body": str(card.get("body") or "")[:400], "at": float(card.get("at") or 0)})
     items.sort(key=lambda item: item["at"], reverse=True)
     # With areas, the page leads with its brief; without, the old summary.
+    if project.get("area") in store["areas"]:
+        start_record_read(project["area"], every=RECORD_PAGE_EVERY)
     writing = start_brief(slug, entries) if store["areas"] else start_summary(slug, cards)
     return {"subject": project.get("name") or name, "slug": slug, "state": project.get("state", "active"),
             "summary": (project.get("summary") or {}).get("text"), "summarizing": writing,
@@ -4203,8 +4209,9 @@ def subject_view(name: str) -> dict:
             "own_key": isinstance(project.get("key"), list),
             "types": [{"name": n, "key": t["key"]} for n, t in sorted(store["types"].items())],
             "area": project.get("area") if project.get("area") in store["areas"] else None,
-            "stage": project.get("stage"),
-            "areas": [{"slug": slug, "name": a["name"], "stages": a["stages"]} for slug, a in store["areas"].items()],
+            "stage": shown_stage(project, store), "record": record_view(project, store),
+            "areas": [{"slug": slug, "name": a["name"], "stages": a["stages"], "prepares": a["prepares"]}
+                      for slug, a in store["areas"].items()],
             "brief": project.get("brief") if store["areas"] else None}
 
 
@@ -4227,7 +4234,9 @@ def load_projects() -> dict:
     return {"projects": projects, "forgotten": [s for s in saved.get("forgotten") or [] if isinstance(s, str)],
             "types": types, "areas": areas,
             "suggestions": [x for x in saved.get("suggestions") or [] if isinstance(x, dict) and x.get("id")],
-            "declined": [x for x in saved.get("declined") or [] if isinstance(x, str)][-500:]}
+            "declined": [x for x in saved.get("declined") or [] if isinstance(x, str)][-500:],
+            "records_asked": {k: v for k, v in (saved.get("records_asked") or {}).items()
+                              if isinstance(v, (int, float)) and not isinstance(v, bool)}}
 
 
 # The apps a project's sources can come from. Which of them hold what matters depends on the work: a deal
@@ -4339,7 +4348,7 @@ def projects_view() -> dict:
                        "summary": (kept.get("summary") or {}).get("text"),
                        "suggested_type": kept.get("suggested_type") if not kept.get("type") else None,
                        "area": kept.get("area") if kept.get("area") in store["areas"] else None,
-                       "stage": kept.get("stage")})
+                       "stage": shown_stage(kept, store) if kept else None})
         if with_areas:
             # Quiet goes by new cards, not by the owner tidying it.
             result[-1]["state"] = effective_state(kept, seen.get("at") or float(kept.get("created") or 0), store)
@@ -4375,7 +4384,8 @@ def change_project(fields: dict) -> dict:
                 project["area"] = area
             else:
                 project.pop("area", None)
-        if "stage" in fields:
+        if "stage" in fields and not (store["areas"].get(project.get("area") or "") or {}).get("record"):
+            # Where a record is kept, the stage is changed there, not here.
             stage = " ".join(str(fields.get("stage") or "").split())[:24]
             if stage:
                 project["stage"] = stage
@@ -4447,6 +4457,7 @@ def change_project(fields: dict) -> dict:
 PROJECT_SOURCES = "hermit/project-sources"
 SOURCE_LIMIT = 40
 SOURCE_FIELDS = 6
+SOURCE_VALUE = 300  # a CRM row's Next Step is often a long note
 LINK_PATTERN = re.compile(r"https?://[^\s)<>\]\"']+")
 
 
@@ -4515,6 +4526,12 @@ def apply_source(store: dict, request: dict, by: str) -> None:
     short fields of its own: a CRM row's stage, a Linear issue's status, a folder's latest file."""
     name = " ".join(str(request.get("project") or "").split())[:60]
     url = str(request.get("url") or "").strip()[:500]
+    if request.get("missing") is True and subject_slug(name):
+        # A bot looked and the project has no row in its source of truth.
+        project = store["projects"].get(project_slug(subject_slug(name), store))
+        if project and not project_record(project):
+            project["record_missing"] = time.time()
+        return
     if not subject_slug(name) or not url.startswith(("http://", "https://")):
         return
     slug = project_slug(subject_slug(name), store)
@@ -4523,7 +4540,7 @@ def apply_source(store: dict, request: dict, by: str) -> None:
     project = store["projects"].setdefault(slug, {"name": name, "state": "active", "created": time.time()})
     sources = [s for s in project.get("sources") or [] if isinstance(s, dict) and s.get("url") != url]
     if not request.get("remove"):
-        fields = [{"label": str(f.get("label"))[:40], "value": str(f.get("value"))[:120]}
+        fields = [{"label": str(f.get("label"))[:40], "value": str(f.get("value"))[:SOURCE_VALUE]}
                   for f in request.get("fields") or [] if isinstance(f, dict) and f.get("label")][:SOURCE_FIELDS]
         entry = {"url": url, "title": str(request.get("title") or "")[:120], "kind": source_kind(url),
                  "by": by, "at": time.time()}
@@ -4531,6 +4548,7 @@ def apply_source(store: dict, request: dict, by: str) -> None:
             entry["fields"] = fields
         if request.get("primary"):
             entry["primary"] = True
+            project.pop("record_missing", None)
         sources.insert(0, entry)
     project["sources"] = sources[:SOURCE_LIMIT]
     project["changed"] = time.time()
@@ -4680,7 +4698,17 @@ Write JSON only:
 
 A card's claim is what a bot believed that day. When it's more than five days old and nothing newer backs it,
 leave it out rather than state it as true now.
-Each information and action item is {"text": "...", "evidence": ["m2", "c5"]}, citing the evidence it rests
+
+When there's a record (r1, the project's row in its source of truth), it is the truth for status, stage, dates
+and next step: never infer them from cards or mail, and don't repeat them in information, which is for what the
+record doesn't hold. When a card or mail newer than the record's own dates shows the record is out of date (a
+meeting happened, a reply came in, a promised thing was sent, the status moved on), add it to "behind":
+ "behind": up to 3 items, each {"field": the record's field as it's labelled, "record": what the record says,
+   "now": what it should say, in the record's own words and vocabulary, "evidence": the newer cards or mail}.
+Only for fields the record has, and only with evidence newer than the record says. Without a record, leave
+"behind" out. Bringing the record up to date is never an action: it's what "behind" is for. A next step the
+record names that mail shows was already done is behind, not an action.
+Each information, action and behind item is {"text": "...", "evidence": ["m2", "c5"]}, citing the evidence it rests
 on. An item you can't tie to evidence, or that you'd be guessing at, is left out. Short plain sentences, with
 names and dates; compare dates with today and say plainly what's past. Never tell the owner to check something
 themselves."""
@@ -4704,7 +4732,9 @@ def thread_read(account: str, thread: str, cache: dict) -> dict:
                 people += [a.lower() for a in EMAIL.findall(headers.get(name, ""))]
             at = int(message.get("internalDate") or 0) / 1000
             if newest is None or at >= newest["at"]:
-                newest = {"at": at, "from": headers.get("From", "")[:120], "sent": "SENT" in (message.get("labelIds") or [])}
+                newest = {"at": at, "from": headers.get("From", "")[:120], "sent": "SENT" in (message.get("labelIds") or []),
+                          # What it says, in Gmail's own snippet: a subject alone hid that a promised video went out.
+                          "says": html.unescape(str(message.get("snippet") or ""))[:240]}
         cache[key] = {"people": people, "newest": newest}
     return cache[key]
 
@@ -4752,9 +4782,16 @@ def when_said(stamp: float) -> str:
     return f"{datetime.datetime.fromtimestamp(stamp).strftime('%a %b %-d %-I:%M %p')} ({ago})"
 
 
-def brief_evidence(cards: list[dict], mail: list[dict]) -> tuple[list[dict], dict]:
+def brief_evidence(cards: list[dict], mail: list[dict], record: dict | None = None,
+                   source: str | None = None) -> tuple[list[dict], dict]:
     """What the model reads, and what each citation points to, for the app."""
     shown, points = [], {}
+    if record:
+        shown.append({"id": "r1", "record": source or record.get("title") or "record",
+                      "read": when_said(float(record.get("at") or 0)),
+                      "fields": {f["label"]: f["value"] for f in record.get("fields") or []}})
+        points["r1"] = {"kind": "record", "title": source or record.get("title") or "Record",
+                        "at": float(record.get("at") or 0), "url": record.get("url")}
     for index, entry in enumerate(sorted(cards, key=lambda c: c["at"])[-24:], 1):
         card = entry["card"]
         status = "done: " + {"replied": "the owner replied", "sent": "the owner sent it", "fyi": "the owner was only copied",
@@ -4769,6 +4806,7 @@ def brief_evidence(cards: list[dict], mail: list[dict]) -> tuple[list[dict], dic
     for index, thread in enumerate(mail, 1):
         shown.append({"id": f"m{index}", "when": when_said(thread["at"]), "subject": thread["subject"],
                       "newest message from": "the owner" if thread["sent"] else thread["from"],
+                      **({"it begins": thread["says"]} if thread.get("says") else {}),
                       "messages": thread.get("count")})
         points[f"m{index}"] = {"kind": "mail", "title": thread["subject"] or "(no subject)", "at": thread["at"],
                                "url": f"https://mail.google.com/mail/?authuser={thread['account']}#all/{thread['id']}",
@@ -4791,16 +4829,19 @@ def write_brief(slug: str, cards: list[dict], post=None) -> None:
         # Who wrote last, from the thread itself.
         newest = thread_read(thread["account"], thread["id"], cache)["newest"]
         if newest:
-            thread.update(at=newest["at"], sent=newest["sent"], **({"from": newest["from"]} if newest["from"] else {}))
+            thread.update(at=newest["at"], sent=newest["sent"], says=newest.get("says") or "",
+                          **({"from": newest["from"]} if newest["from"] else {}))
     mail.sort(key=lambda t: -t["at"])
-    shown, points = brief_evidence(cards, mail)
     store = load_projects()
     project = store["projects"].get(slug) or {}
     area = store["areas"].get(project.get("area") or "") or {}
+    record = project_record(project, area) if area.get("record") else None
+    shown, points = brief_evidence(cards, mail, record, area.get("record"))
     messages = [{"role": "system", "content": BRIEF_INSTRUCTIONS},
                 {"role": "user", "content": json.dumps({
                     "project": project.get("name") or slug, "today": datetime.date.today().strftime("%A %B %-d, %Y"),
-                    "area": area.get("name"), "stage": project.get("stage"), "stages": area.get("stages"),
+                    "area": area.get("name"), "stages": area.get("stages"),
+                    **({} if area.get("record") else {"stage": project.get("stage")}),
                     "evidence": shown}, ensure_ascii=False)}]
     response = front_request(model, messages, None, max_tokens=1500, post=post, temperature=0, seconds=BACKFILL_SECONDS)
     text = str((((response.get("choices") or [{}])[0] or {}).get("message") or {}).get("content") or "")
@@ -4814,6 +4855,17 @@ def write_brief(slug: str, cards: list[dict], post=None) -> None:
                 continue
             cited = [points[e] for e in item.get("evidence") or [] if isinstance(e, str) and e in points]
             words = " ".join(str(item.get("text") or "").split())[:300]
+            if name == "behind":
+                # The record is behind only on newer evidence than the record itself, for a field it has.
+                labels = {f["label"].lower(): f["label"] for f in (record or {}).get("fields") or []}
+                field = labels.get(" ".join(str(item.get("field") or "").split()).lower())
+                cited = [e for e in cited if e["kind"] != "record"]
+                now = " ".join(str(item.get("now") or "").split())[:120]
+                if not record or not field or not now or not cited:
+                    continue
+                kept.append({"field": field, "record": " ".join(str(item.get("record") or "").split())[:120],
+                             "now": now, "evidence": cited[:3]})
+                continue
             # No evidence, no item: a claim that can't be traced isn't shown.
             if not words or not cited:
                 continue
@@ -4824,7 +4876,8 @@ def write_brief(slug: str, cards: list[dict], post=None) -> None:
         return kept[:BRIEF_ITEMS]
 
     brief = {"line": " ".join(str(answer.get("line") or "").split())[:300], "information": items("information", False),
-             "actions": items("actions", True), "at": time.time(), "key": brief_key(cards),
+             "actions": items("actions", True), "behind": items("behind", False)[:3] if record else [],
+             "record_at": (record or {}).get("at"), "at": time.time(), "key": brief_key(cards),
              "people": people, "mail": len(mail)}
     try:
         prepare_actions(slug, brief, cards)
@@ -4849,7 +4902,7 @@ PREPARE_HOURS = (7, 21)
 PREPARE_PER_DAY = 10
 PREPARE_ASK = """[Note from Hermit] Prepare these for me to approve, for the project "{project}" in {area}. Send nothing, change nothing and contact no one: make each one a card I can approve with one tap, with subject "{project}".
 - A reply or a nudge: a Mail card to the person, with To, Subject and the whole body in my voice (reply_to_message_id when it answers a thread), and a Send button.
-- A CRM change: a card naming the record, each field's current value and the new one, and an Approve button whose message tells you to make exactly that change.
+- A CRM change: a card naming the record, each field's current value and the new one, and an Approve button whose message tells you to make exactly that change and then attach the row again with hermit_project (action source, primary, its fields as the row now has them).
 - A meeting: an invite card for a time my calendar has free.
 - Anything that needs my judgment: a question card with the choices.
 If one is already done, or you can't prepare it from what you can see, say so in one short line instead of a card.
@@ -4860,7 +4913,7 @@ Open items:
 def prepare_key(slug: str, item: dict) -> str:
     """An open item by what it rests on, so rewording in the next brief doesn't prepare it twice."""
     refs = sorted(e.get("url") or f"{e.get('profile')}:{e.get('message')}" for e in item.get("evidence") or [])
-    return hashlib.sha256("|".join([slug, *refs]).encode()).hexdigest()[:16]
+    return hashlib.sha256("|".join([slug, *refs, *([f"field:{item['field']}"] if item.get("field") else [])]).encode()).hexdigest()[:16]
 
 
 def prepare_actions(slug: str, brief: dict, cards: list[dict], post=profile_api, now: float | None = None) -> int:
@@ -4878,7 +4931,10 @@ def prepare_actions(slug: str, brief: dict, cards: list[dict], post=profile_api,
     today = sum(1 for p in store["projects"].values() if p.get("area") == project.get("area")
                 for at in (p.get("prepared") or {}).values() if now - float(at) < 86400)
     wanted = []
-    for item in brief.get("actions") or []:
+    # The record behind what happened comes first: a change to its row, for the owner to approve.
+    behind = [{"text": f"Update {area.get('record') or 'the record'}: {b['field']} from \"{b['record']}\" to \"{b['now']}\"",
+               "who": "you", "field": b["field"], "evidence": b["evidence"]} for b in brief.get("behind") or []]
+    for item in behind + (brief.get("actions") or []):
         if item.get("who") != "you" or prepare_key(slug, item) in done:
             continue
         # Already a card waiting on the owner: it's ready to approve as it is.
@@ -4891,26 +4947,37 @@ def prepare_actions(slug: str, brief: dict, cards: list[dict], post=profile_api,
     counts = collections.Counter(e["profile"] for e in cards)
     bots = [b for b, _ in counts.most_common() if b in (area.get("bots") or [])] or (area.get("bots") or []) \
         or [b for b, _ in counts.most_common()]
-    profile = next((b for b in bots if b in homes()), None)
-    target = bot_chat_session(profile) if profile else None
-    if not target:
-        return 0
-    lines = "\n".join(f"- {item['text']} (from: " + "; ".join(
-        f"{e['title']}, {datetime.datetime.fromtimestamp(e['at']).strftime('%b %-d')}" for e in item["evidence"]) + ")"
-        for item in wanted)
-    status = post(profile, "POST", "/v1/runs", {"input": PREPARE_ASK.format(
-        project=project.get("name") or slug, area=area["name"], items=lines), "session_id": target})
-    if not 200 <= status < 300:
+    usual = next((b for b in bots if b in homes()), None)
+    # Changes to the record go to the bot that keeps it; the rest to the project's busiest bot.
+    keeper = area.get("record_bot") if area.get("record_bot") in homes() else usual
+    groups: dict[str, list[dict]] = {}
+    for item in wanted:
+        profile = keeper if item.get("field") else usual
+        if profile:
+            groups.setdefault(profile, []).append(item)
+    asked = []
+    for profile, group in groups.items():
+        target = bot_chat_session(profile)
+        if not target:
+            continue
+        lines = "\n".join(f"- {item['text']} (from: " + "; ".join(
+            f"{e['title']}, {datetime.datetime.fromtimestamp(e['at']).strftime('%b %-d')}" for e in item["evidence"]) + ")"
+            for item in group)
+        status = post(profile, "POST", "/v1/runs", {"input": PREPARE_ASK.format(
+            project=project.get("name") or slug, area=area["name"], items=lines), "session_id": target})
+        if 200 <= status < 300:
+            asked += group
+            print(f"projects: asked {profile} to prepare {len(group)} for {slug}", flush=True)
+    if not asked:
         return 0
     with projects_lock:
         store = load_projects()
         if slug in store["projects"]:
             marks = store["projects"][slug].setdefault("prepared", {})
-            for item in wanted:
+            for item in asked:
                 marks[prepare_key(slug, item)] = now
             write_json(PROJECTS, store)
-    print(f"projects: asked {profile} to prepare {len(wanted)} for {slug}", flush=True)
-    return len(wanted)
+    return len(asked)
 
 
 def brief_key(cards: list[dict]) -> str:
@@ -4928,7 +4995,10 @@ def start_brief(slug: str, cards: list[dict], post=None) -> bool:
     if not project:
         return False
     done = project.get("brief") or {}
-    if done.get("key") == brief_key(cards) and time.time() - float(done.get("at") or 0) < BRIEF_EVERY:
+    store = load_projects()
+    record = project_record(project, store["areas"].get(project.get("area") or ""))
+    if done.get("key") == brief_key(cards) and time.time() - float(done.get("at") or 0) < BRIEF_EVERY \
+            and done.get("record_at") == (record or {}).get("at"):
         return False
     with summary_lock:
         if slug in briefing:
@@ -5026,6 +5096,10 @@ def clean_area(value: dict) -> dict:
             "bots_add": value.get("bots_add") is True,
             # Its bots prepare what's open on the owner's side, ready to approve.
             "prepares": value.get("prepares") is True,
+            # Where its projects' truth is kept, such as "Notion CRM": stage and dates are read from the row there.
+            "record": " ".join(str(value.get("record") or "").split())[:40],
+            # The bot that reads and changes the rows there: one with that app and its skills.
+            "record_bot": value.get("record_bot") if isinstance(value.get("record_bot"), str) else "",
             "symbol": str(value.get("symbol") or "")[:40], "color": str(value.get("color") or "")[:12],
             "order": value.get("order") if isinstance(value.get("order"), int) else None,
             "created": value.get("created") or time.time()}
@@ -5082,6 +5156,8 @@ def set_stage(store: dict, request: dict, by: str) -> None:
     project = store["projects"].get(slug)
     if not project or project.get("merged"):
         return
+    if (store["areas"].get(project.get("area") or "") or {}).get("record"):
+        return  # its stage is its record's, read from the row itself, never set apart from it
     stage = " ".join(str(request.get("stage") or "").split())[:24]
     if stage:
         project["stage"] = stage
@@ -5091,6 +5167,139 @@ def set_stage(store: dict, request: dict, by: str) -> None:
     if request.get("closed") is True and project.get("state") != "archived":
         # Closed in its source: offered for archiving rather than done behind the owner's back.
         take_proposal(store, {"kind": "archive", "name": project["name"], "why": f"Closed in its source ({stage or 'done'})"}, by)
+
+
+# ---- Records: an area can name where its projects' truth is kept, such as a Notion CRM. Then each project's
+# stage, dates and next step are copied from its row there, by a bot reading the row, and never inferred from
+# cards or mail. What mail shows that the row doesn't becomes a change to the row for the owner to approve.
+
+STAGE_LABELS = ("status", "stage", "pipeline stage", "deal stage", "lifecycle")
+RECORD_EVERY = 6 * 3600       # a row older than this is read again
+RECORD_PAGE_EVERY = 1800      # opening a page asks at most this often
+RECORD_SECONDS = 600
+record_lock = threading.Lock()
+reading_records: set[str] = set()
+RECORD_ASK = """[Note from Hermit] Read only. For each project below, open its row in {record} and attach it with hermit_project, action source: project (the name exactly as below), url (the row's own link), title "{record}", primary true, and fields copied exactly as the row has them now: the row's status first (label it as the row does), then Last Contact, Next Step and its date, and up to two more that matter. Copy the values as they are; don't summarize, correct or bring them up to date. When you're sure a project has no row, call hermit_project action source with that project and missing true.
+Change nothing in {record}, send nothing and contact no one. End with one line of JSON: {{"result": "read N rows"}}.
+Projects:
+{projects}"""
+
+
+def project_record(project: dict, area: dict | None = None) -> dict | None:
+    """The project's row in its area's source of truth: the primary source named for it, else the first primary."""
+    primary = [s for s in project.get("sources") or [] if isinstance(s, dict) and s.get("primary")]
+    named = (area or {}).get("record")
+    return next((s for s in primary if named and s.get("title") == named), None) or (primary[0] if primary else None)
+
+
+def record_stage(record: dict | None) -> str | None:
+    for field in (record or {}).get("fields") or []:
+        if str(field.get("label") or "").strip().lower() in STAGE_LABELS and str(field.get("value") or "").strip():
+            return " ".join(str(field["value"]).split())[:24]
+    return None
+
+
+def shown_stage(project: dict, store: dict) -> str | None:
+    """Where a project is: its record's status in an area that keeps records, else the stage it was given."""
+    area = store["areas"].get(project.get("area") or "") or {}
+    if area.get("record"):
+        return record_stage(project_record(project, area))
+    return project.get("stage")
+
+
+def record_view(project: dict, store: dict) -> dict | None:
+    area = store["areas"].get(project.get("area") or "") or {}
+    if not area.get("record"):
+        return None
+    record = project_record(project, area)
+    view = {"source": area["record"], "stage": record_stage(record),
+            "reading": (project.get("area") or "") in reading_records}
+    if record:
+        view.update(url=record.get("url"),
+                    fields=[f for f in record.get("fields") or [] if str(f.get("value") or "").strip() not in ("", "(empty)", "—", "-")], checked=record.get("at"), by=record.get("by"))
+    elif project.get("record_missing"):
+        view["missing"] = project["record_missing"]
+    return view
+
+
+def records_due(area_slug: str, store: dict, now: float) -> list[dict]:
+    """The area's live projects whose row hasn't been read lately."""
+    area = store["areas"].get(area_slug) or {}
+    due = []
+    for project in store["projects"].values():
+        if project.get("area") != area_slug or project.get("merged") or project.get("state") == "archived":
+            continue
+        record = project_record(project, area)
+        if record and now - float(record.get("at") or 0) < RECORD_EVERY:
+            continue
+        if not record and now - float(project.get("record_missing") or 0) < 86400:
+            continue  # said to have no row today
+        due.append(project)
+    return due
+
+
+def start_record_read(area_slug: str, every: float = RECORD_EVERY, now: float | None = None,
+                      run=subprocess.run, wait: bool = False) -> bool:
+    """Has one of the area's bots read its projects' rows, out of sight, when they're due."""
+    now = now or time.time()
+    if not integration_on("subjects"):
+        return False
+    with projects_lock:
+        store = load_projects()
+        area = store["areas"].get(area_slug)
+        if not area or not area.get("record") or now - float(store["records_asked"].get(area_slug) or 0) < every:
+            return False
+        due = records_due(area_slug, store, now)
+        profile = next((b for b in [area.get("record_bot"), *(area.get("bots") or [])] if b and b in homes()), None)
+        if not due or not profile:
+            return False
+        with record_lock:
+            if area_slug in reading_records:
+                return False
+            reading_records.add(area_slug)
+        store["records_asked"][area_slug] = now
+        write_json(PROJECTS, store)
+    lines = "\n".join(f"- {p['name']}" + (f" (its row: {r['url']})" if (r := project_record(p, area)) and r.get("url") else "")
+                      for p in due[:20])
+    ask = RECORD_ASK.format(record=area["record"], projects=lines)
+
+    def read():
+        handle, name = tempfile.mkstemp(prefix="hermit-record.", suffix=".txt")
+        query = pathlib.Path(name)
+        try:
+            with os.fdopen(handle, "w") as file:
+                file.write(ask)
+            done = run([hermes_binary(), "-p", profile, "chat", "-Q", "--oneshot", "--query-file", str(query),
+                        "--source", "tool", "--format", "stream-json", "--max-turns", "60"],
+                       capture_output=True, text=True, timeout=RECORD_SECONDS, stdin=subprocess.DEVNULL)
+            outcome = solo_outcome(done.stdout)
+            if outcome.get("side"):
+                profile_api(profile, "PATCH", f"/api/sessions/{outcome['side']}", {"archived": True})
+            take_source_requests()
+            print(f"projects: {profile} read {area['record']} for {len(due)} in {area_slug}: "
+                  f"{'ok' if outcome.get('ok') else 'failed'}", flush=True)
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"projects: no record read for {area_slug}: {type(error).__name__}", flush=True)
+        finally:
+            query.unlink(missing_ok=True)
+            with record_lock:
+                reading_records.discard(area_slug)
+
+    if wait:
+        read()
+    else:
+        threading.Thread(target=read, daemon=True).start()
+    return True
+
+
+def read_records_due(now: float | None = None) -> None:
+    """From the settle loop: each area that keeps records reads its due rows, by day."""
+    now = now or time.time()
+    if not PREPARE_HOURS[0] <= datetime.datetime.fromtimestamp(now).hour < PREPARE_HOURS[1]:
+        return
+    for slug, area in load_projects()["areas"].items():
+        if area.get("record"):
+            start_record_read(slug, now=now)
 
 
 def effective_state(project: dict, at: float, store: dict) -> str:
@@ -5185,6 +5394,7 @@ def area_view(name: str) -> dict:
     if not slug:
         return {"area": None}
     area = next(a for a in view.get("areas") or [] if a["slug"] == slug)
+    start_record_read(slug, every=RECORD_PAGE_EVERY)  # rows not read lately are read while the page is open
     return {"area": area, "projects": [p for p in view["projects"] if p.get("area") == slug],
             "waiting": area_waiting(slug, store),
             "pulse": pulse_items(slug, store), "suggestions": [x for x in view.get("suggestions") or []
@@ -5224,7 +5434,8 @@ def change_area(fields: dict) -> None:
             return
         current = store["areas"].get(slug) or {"name": name}
         updated = {**current, **{k: fields[k] for k in ("about", "project_is", "apps", "stages", "bots", "quiet_days",
-                                                        "bots_add", "prepares", "symbol", "color", "order") if k in fields}}
+                                                        "bots_add", "prepares", "record", "record_bot", "symbol", "color", "order")
+                                     if k in fields}}
         if (renamed := " ".join(str(fields.get("rename") or "").split())[:40]) and subject_slug(renamed):
             updated["name"] = renamed
             if subject_slug(renamed) != slug:

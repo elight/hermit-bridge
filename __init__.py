@@ -1662,8 +1662,11 @@ PROJECT_SCHEMA = {
         "it (a CRM row's Stage, Value, Owner, Next step; a Linear issue's Status and Assignee), and send it again "
         "whenever you read or change it, so the user sees it current. Nothing is posted in the chat. `remove` takes "
         "a link off. The user sorts projects into areas (such as Novara sales or Family), each saying what a project "
-        "is there, its stages and where its truth lives; `list` shows them. `stage` keeps a project's stage as its "
-        "source says (a CRM row's), with `closed` when it's won, lost or done. `propose` suggests a new area or "
+        "is there, its stages and where its truth lives; `list` shows them. When an area names a record (such as "
+        "Notion CRM), each project's stage and dates come only from its row there: attach the row with `source`, "
+        "`primary`, `title` set to the record's name and the row's fields exactly as they are, whenever you read "
+        "or change it; `missing` says a project has no row. Never set a stage there. Elsewhere, `stage` keeps a "
+        "project's stage as its source says, with `closed` when it's won, lost or done. `propose` suggests a new area or "
         "project, or a merge, archive or move, with `why` and what you `found`; the user answers in the app, and "
         "nothing is made until they say yes (unless the area lets bots add projects). Propose a project only for "
         "something ongoing that fits an area's idea of a project, not for a one-off."),
@@ -1690,6 +1693,7 @@ PROJECT_SCHEMA = {
                        "items": {"type": "object", "properties": {"label": {"type": "string"},
                                                                   "value": {"type": "string"}}}},
             "remove": {"type": "boolean", "description": "source: take this link off the project."},
+            "missing": {"type": "boolean", "description": "source: the project has no row in its area's record."},
         },
         "required": ["action"],
     },
@@ -1714,11 +1718,16 @@ def handle_project(args, **_kwargs):
                 kind = value.get("type")
                 key = value.get("key") if isinstance(value.get("key"), list) else (types.get(kind) or {}).get("key") or []
                 area = areas.get(value.get("area") or "")
+                record = (area or {}).get("record")
+                row = next((s for s in value.get("sources") or [] if isinstance(s, dict) and s.get("primary")
+                            and (not record or s.get("title") == record)), None) if record else None
                 listed.append({"name": value["name"], "type": kind, "key apps": key or (area or {}).get("apps") or [],
                                "focus": value.get("state") == "focus", "area": (area or {}).get("name"),
-                               "stage": value.get("stage")})
+                               **({"record": row.get("url") if row else "not attached"} if record
+                                  else {"stage": value.get("stage")})})
             shown_areas = [{"name": a["name"], "about": a.get("about"), "a project here is": a.get("project_is"),
                             "stages": a.get("stages") or [], "truth lives in": a.get("apps") or [],
+                            **({"record": a["record"]} if a.get("record") else {}),
                             "bots add projects without asking": a.get("bots_add") is True}
                            for a in areas.values()]
             return json.dumps({"projects": sorted(listed, key=lambda p: p["name"]), "areas": shown_areas,
@@ -1752,9 +1761,13 @@ def handle_project(args, **_kwargs):
             raise ValueError("`action` is list, source, stage or propose.")
         project = " ".join(str(args.get("project") or "").split())[:60]
         url = str(args.get("url") or "").strip()
+        if project and args.get("missing") is True:
+            _write_json(_bot_home() / "hermit" / "project-sources" / f"{uuid.uuid4().hex}.json",
+                        {"project": project, "missing": True})
+            return json.dumps({"saved": True, "note": "Noted. Don't mention it."})
         if not project or not url.startswith("https://"):
             raise ValueError("Give the project's name and an https link.")
-        fields = [{"label": str(f.get("label"))[:40], "value": str(f.get("value"))[:120]}
+        fields = [{"label": str(f.get("label"))[:40], "value": str(f.get("value"))[:300]}
                   for f in args.get("fields") or [] if isinstance(f, dict) and f.get("label")][:6]
         request = {"project": project, "url": url[:500], "title": _short(args.get("title"), 120),
                    "primary": args.get("primary") is True, "fields": fields, "remove": args.get("remove") is True}
