@@ -3683,6 +3683,122 @@ def mail_message(account: str, message: str, now: float | None = None) -> dict:
     return preview
 
 
+# A mail notice, ready to act on: what the email says in a sentence, the whole of it, and when a reply is
+# expected, that reply drafted in the owner's voice, to edit and send from the card. Kept, so each email is read
+# once; the settle loop gets the waiting ones ready by day, so they're there before the deck is opened.
+MAIL_NOTES = STATE / "mail-notes.json"
+MAIL_NOTES_KEPT = 400
+MAIL_BODY_SHOWN = 20000
+mail_note_lock = threading.Lock()
+noting: set[tuple[str, str]] = set()
+MAIL_NOTE_INSTRUCTIONS = """You read one email for {owner}, its recipient, and get the reply ready.
+
+Answer with JSON only:
+{{"summary": one short plain sentence, 25 words at most: what they want or say, with any ask or date in it.
+   Start with the substance ("Wants to know whether..."), never "This email" or their name.
+ "reply": true when a personal reply from {owner} is expected; false for newsletters, surveys, receipts, automated
+   or bulk mail, announcements, invitations handled by the calendar, or a note that needs nothing back.
+ "why": when reply is false, a few words why, such as "a survey sent to every attendee".
+ "draft": when reply is true, the reply's body in {owner}'s voice: short, plain, warm and direct, answering what
+   they asked, signed "{first}". Match how {owner} writes in any quoted earlier messages.}}
+
+Never invent facts, dates, prices or commitments. When the reply needs one that the email doesn't give, leave a
+short bracketed gap naming it, such as [date] or [price]; never put advice or notes to {first} in the draft."""
+
+
+owner_names: dict[str, str] = {}
+
+
+def owner_name(account: str) -> str:
+    """The owner's name as their own sent mail gives it, for signing a draft when the email only has the address."""
+    if account not in owner_names:
+        try:
+            done = run_gog(["gmail", "search", "in:sent", "--account", account, "--max", "10"], timeout=30)
+            found = mail_threads(json.loads(done.stdout)) if done.returncode == 0 else []
+        except (ValueError, OSError, subprocess.SubprocessError):
+            found = []
+        named = (re.sub(r"\s*<[^>]*>\s*$", "", t["from"]).strip().strip('"') for t in found
+                 if account.lower() in str(t.get("from") or "").lower())
+        owner_names[account] = next((n for n in named if n and "@" not in n), "")
+    return owner_names[account]
+
+
+def load_mail_notes() -> dict:
+    return read_state(MAIL_NOTES)
+
+
+def mail_note(account: str, message: str, post=None) -> dict:
+    """The email's preview, its whole text, a summary and a drafted reply, written once and kept."""
+    preview = mail_message(account, message)
+    key = f"{account}:{message}"
+    kept = load_mail_notes().get(key)
+    if kept:
+        return {**preview, **kept, **({"reply": False, "why": "You replied"} if preview.get("replied") else {})}
+    model = projects_model()
+    if not model:
+        raise VoiceError("No model is set up to read mail.")
+    done = run_gog(["gmail", "get", message, "--account", account], timeout=40)
+    if done.returncode != 0:
+        raise VoiceError("Gmail didn't answer.")
+    data = json.loads(done.stdout)
+    headers = data.get("headers") or {}
+    body = str(data.get("body") or "").replace("\r\n", "\n").strip()
+    own = next((part for part in str(headers.get("to") or "").split(",") if account.lower() in part.lower()), "")
+    owner = re.sub(r"\s*<[^>]*>\s*$", "", own).strip().strip('"')
+    owner = owner if owner and "@" not in owner else owner_name(account) or "the owner"
+    first = owner.split()[0] if owner != "the owner" else ""
+    asked = {"from": headers.get("from"), "to": headers.get("to"), "cc": headers.get("cc"),
+             "subject": headers.get("subject"), "date": headers.get("date"), "body": body[:8000]}
+    messages = [{"role": "system", "content": MAIL_NOTE_INSTRUCTIONS.format(owner=owner, first=first or "the owner")},
+                {"role": "user", "content": json.dumps(asked, ensure_ascii=False)}]
+    response = front_request(model, messages, None, max_tokens=1200, post=post, temperature=0.2, seconds=BACKFILL_SECONDS)
+    text = str((((response.get("choices") or [{}])[0] or {}).get("message") or {}).get("content") or "")
+    text = re.sub(r"<think>.*?(</think>|$)", "", text, flags=re.S)
+    answer = json.loads(text[text.index("{"):text.rindex("}") + 1])
+    note = {"summary": " ".join(str(answer.get("summary") or "").split())[:400], "body": body[:MAIL_BODY_SHOWN],
+            "reply": answer.get("reply") is True, "at_noted": time.time()}
+    if note["reply"] and str(answer.get("draft") or "").strip():
+        subject = str(headers.get("subject") or "")
+        reply_to = (EMAIL.findall(str(headers.get("reply_to") or "")) or [preview.get("address") or ""])[0]
+        cc = [a for a in EMAIL.findall(str(headers.get("cc") or "")) if a.lower() != account.lower()]
+        note["draft"] = {"from": account, "to": reply_to, "cc": ", ".join(cc[:6]),
+                         "subject": subject if subject.lower().startswith("re:") else f"Re: {subject}",
+                         "body": str(answer["draft"]).strip()[:6000], "reply_to_message_id": message}
+    elif not note["reply"]:
+        note["why"] = " ".join(str(answer.get("why") or "").split())[:120]
+    with mail_note_lock:
+        notes = load_mail_notes()
+        notes[key] = note
+        if len(notes) > MAIL_NOTES_KEPT:
+            for old in sorted(notes, key=lambda k: notes[k].get("at_noted") or 0)[:len(notes) - MAIL_NOTES_KEPT]:
+                notes.pop(old, None)
+        write_json(MAIL_NOTES, notes)
+    return {**preview, **note, **({"reply": False, "why": "You replied"} if preview.get("replied") else {})}
+
+
+def note_waiting_mail(limit: int = 8) -> int:
+    """From the settle loop, by day: the mail notices waiting on the owner get their summary and draft ahead."""
+    if not integration_on("prepareWork") or not integration_on("subjects"):
+        return 0
+    if not PREPARE_HOURS[0] <= datetime.datetime.now().hour < PREPARE_HOURS[1]:
+        return 0
+    store, notes, done = load_projects(), load_mail_notes(), 0
+    for slug in store["areas"]:
+        for entry in area_waiting(slug, store):
+            card = entry.get("card") or {}
+            ref = gmail_ref(card)
+            if not ref or str(card.get("app") or "").lower() in ("mail", "email", "gmail") or f"{ref[0]}:{ref[1]}" in notes:
+                continue
+            try:
+                mail_note(*ref)
+                done += 1
+            except (VoiceError, ValueError, OSError, subprocess.SubprocessError):
+                continue
+            if done >= limit:
+                return done
+    return done
+
+
 def draft_to(card: dict) -> str | None:
     """The one address a mail draft card is to."""
     if str(card.get("app") or "").lower() not in ("mail", "email", "gmail"):
@@ -3836,6 +3952,10 @@ def settle_loop() -> None:
             read_records_due()
         except Exception as error:
             print(f"records: {type(error).__name__}", flush=True)
+        try:
+            note_waiting_mail()
+        except Exception as error:
+            print(f"mail notes: {type(error).__name__}", flush=True)
         time.sleep(SETTLE_EVERY)
 
 
@@ -10703,6 +10823,11 @@ class Handler(BaseHTTPRequestHandler):
             if not authorized(header):
                 return self.json(401, {"error": "unauthorized"})
             return self.json(200, {"rules": link_rules()})
+        if url.path == "/mail/note":
+            if not authorized(header):
+                return self.json(401, {"error": "unauthorized"})
+            asked = urllib.parse.parse_qs(url.query)
+            return self.guarded(lambda: mail_note((asked.get("account") or [""])[0], (asked.get("id") or [""])[0]))
         if url.path == "/mail/message":
             if not authorized(header):
                 return self.json(401, {"error": "unauthorized"})
