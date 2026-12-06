@@ -3682,7 +3682,7 @@ def gmail_ref(card: dict) -> tuple[str, str] | None:
     return None
 
 
-# What a mail notice is about, read from Gmail itself: a card saying "Megan wrote back" said nothing of what she
+# What a mail notice is about, read from Gmail itself: a card saying "Dana wrote back" said nothing of what she
 # wrote. Who, the subject, its first lines, and whether the owner has answered since.
 MAIL_PREVIEW_SECONDS = 600
 mail_previews: dict[tuple[str, str], tuple[float, dict]] = {}
@@ -4415,6 +4415,7 @@ def subject_view(name: str) -> dict:
     # With areas, the page leads with its brief; without, the old summary.
     if project.get("area") in store["areas"]:
         start_record_read(project["area"], every=RECORD_PAGE_EVERY)
+        start_connector_read(project["area"], every=RECORD_PAGE_EVERY)
     writing = start_brief(slug, entries) if store["areas"] else start_summary(slug, cards)
     return {"subject": project.get("name") or name, "slug": slug, "state": project.get("state", "active"),
             "summary": (project.get("summary") or {}).get("text"), "summarizing": writing,
@@ -4460,6 +4461,69 @@ def load_projects() -> dict:
 SOURCE_KINDS = ("notion", "gmail", "linear", "drive", "calendar", "event", "reminder", "github", "slack",
                 "figma", "zoom", "meet", "hubspot", "salesforce", "pipedrive", "attio", "jira", "asana", "clickup",
                 "monday", "airtable", "web")
+APP_TITLES = {"notion": "Notion", "gmail": "Gmail", "linear": "Linear", "drive": "Google Drive", "calendar": "Calendar",
+              "event": "Calendar", "reminder": "Reminders", "github": "GitHub", "slack": "Slack", "figma": "Figma",
+              "zoom": "Zoom", "meet": "Google Meet", "hubspot": "HubSpot", "salesforce": "Salesforce",
+              "pipedrive": "Pipedrive", "attio": "Attio", "jira": "Jira", "asana": "Asana", "clickup": "ClickUp",
+              "monday": "monday.com", "airtable": "Airtable", "web": "Websites"}
+# An area can also name a connector its bots have, such as meeting transcripts in Wispr Flow: "mcp:wispr-flow".
+CONNECTOR_KIND = re.compile(r"mcp:[a-z0-9][a-z0-9_-]{0,47}")
+
+
+def area_app(kind) -> bool:
+    return isinstance(kind, str) and (kind in SOURCE_KINDS or bool(CONNECTOR_KIND.fullmatch(kind)))
+
+
+def connector_title(name: str) -> str:
+    """A connector's name for people: wispr-flow is Wispr Flow."""
+    return " ".join(word[:1].upper() + word[1:] for word in re.split(r"[-_]+", name) if word) or name
+
+
+def app_title(kind: str) -> str:
+    return APP_TITLES.get(kind) or (connector_title(kind[4:]) if kind.startswith("mcp:") else kind)
+
+
+def bot_connectors(home: pathlib.Path) -> list[str]:
+    """The connectors a bot has switched on, by name, from its config."""
+    try:
+        servers = read_yaml(home / "config.yaml").get("mcp_servers")
+    except (OSError, yaml.YAMLError):
+        servers = None
+    return [str(name) for name, value in (servers.items() if isinstance(servers, dict) else [])
+            if not (isinstance(value, dict) and value.get("enabled") is False)]
+
+
+def all_connectors() -> list[dict]:
+    """Every connector any bot has, for an area to name, with the bots that have it. One that shares a name
+    with an app already offered (a Notion connector) is that app."""
+    found: dict[str, list[str]] = {}
+    for profile, home in homes().items():
+        for name in bot_connectors(home):
+            if name not in SOURCE_KINDS and CONNECTOR_KIND.fullmatch(f"mcp:{name}"):
+                found.setdefault(name, []).append(profile)
+    return [{"kind": f"mcp:{name}", "name": connector_title(name), "bots": sorted(bots)}
+            for name, bots in sorted(found.items())]
+
+
+def and_list(words: list[str]) -> str:
+    return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1] if words else ""
+
+
+def area_apps_note(area: dict, profile: str | None = None) -> str:
+    """Where an area's work lives, for a bot working on it: its apps, and the connectors to search."""
+    apps = [k for k in area.get("apps") or [] if area_app(k)]
+    places = [APP_TITLES[k] for k in apps if k in APP_TITLES]
+    tools = [k[4:] for k in apps if CONNECTOR_KIND.fullmatch(k)]
+    mine = set(bot_connectors(homes()[profile])) if profile in homes() else set(tools)
+    have = [connector_title(t) for t in tools if t in mine]
+    lack = [connector_title(t) for t in tools if t not in mine]
+    parts = [f"Its work lives in {and_list(places)}."] if places else []
+    if have:
+        parts.append(f"Search your {and_list(have)} connector{'s' if len(have) > 1 else ''} too: what's been said and "
+                     "written about it is there, such as meeting transcripts and notes.")
+    if lack:
+        parts.append(f"It also lives in {and_list(lack)}, which you can't reach.")
+    return " ".join(parts)
 
 
 def key_apps(slug: str, store: dict) -> list[str]:
@@ -4572,7 +4636,8 @@ def projects_view() -> dict:
                                -p["at"]))
     view = {"projects": result, "types": [{"name": n, "key": t["key"]} for n, t in sorted(store["types"].items())],
             "sorting": bool(backfill_status.get("running")),
-            "sorted": load_card_projects().get("ran"), "areas": [], "suggestions": []}
+            "sorted": load_card_projects().get("ran"), "areas": [], "suggestions": [],
+            "connectors": all_connectors()}
     if with_areas:
         view |= areas_view(store, result, unkept)
     return view
@@ -4741,6 +4806,11 @@ def take_source_requests() -> None:
             write_json(PROJECTS, store)
 
 
+def source_key(source: dict) -> str:
+    """One attached source, by its link, or by its connector and title when it has no link."""
+    return source.get("url") or f"{source.get('kind')}/{source.get('title')}"
+
+
 def apply_source(store: dict, request: dict, by: str) -> None:
     """Attaches, updates or removes one source on a project, by its link. Several can be key, each with a few
     short fields of its own: a CRM row's stage, a Linear issue's status, a folder's latest file."""
@@ -4752,17 +4822,23 @@ def apply_source(store: dict, request: dict, by: str) -> None:
         if project and not project_record(project):
             project["record_missing"] = time.time()
         return
-    if not subject_slug(name) or not url.startswith(("http://", "https://")):
+    # Found through a connector, such as a meeting transcript: its link if it has one, else its title names it.
+    app = str(request.get("app") or "").strip().lower()
+    connector = f"mcp:{app}" if app and CONNECTOR_KIND.fullmatch(f"mcp:{app}") and app not in SOURCE_KINDS else None
+    title = str(request.get("title") or "")[:120]
+    linked = url.startswith(("http://", "https://"))
+    if not subject_slug(name) or not (linked or (connector and title.strip())):
         return
     slug = project_slug(subject_slug(name), store)
     if slug in store["forgotten"]:
         return
     project = store["projects"].setdefault(slug, {"name": name, "state": "active", "created": time.time()})
-    sources = [s for s in project.get("sources") or [] if isinstance(s, dict) and s.get("url") != url]
+    key = url if linked else f"{connector}/{title}"
+    sources = [s for s in project.get("sources") or [] if isinstance(s, dict) and source_key(s) != key]
     if not request.get("remove"):
         fields = [{"label": str(f.get("label"))[:40], "value": str(f.get("value"))[:SOURCE_VALUE]}
                   for f in request.get("fields") or [] if isinstance(f, dict) and f.get("label")][:SOURCE_FIELDS]
-        entry = {"url": url, "title": str(request.get("title") or "")[:120], "kind": source_kind(url),
+        entry = {"url": url if linked else None, "title": title, "kind": connector or source_kind(url),
                  "by": by, "at": time.time()}
         if fields:
             entry["fields"] = fields
@@ -4778,7 +4854,7 @@ def project_sources(slug: str, store: dict, cards: list[tuple[str, dict, float]]
     """Every source of a project: attached ones first (the source of truth leading), then what its cards link
     to, newest first, each link once."""
     attached = [dict(s) for s in (store["projects"].get(slug) or {}).get("sources") or []]
-    seen = {s["url"] for s in attached}
+    seen = {s["url"] for s in attached if s.get("url")}
     gathered = []
     for profile, card, stamp in cards:
         for source in card_sources(card, profile, stamp):
@@ -4902,7 +4978,8 @@ BRIEF_ITEMS = 5
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 briefing: set[str] = set()
 BRIEF_INSTRUCTIONS = """You keep a project's brief for its owner, from the evidence listed: cards their assistants sent
-(c1, c2, ...) and mail with the people involved (m1, m2, ...). Today's date is given.
+(c1, c2, ...), mail with the people involved (m1, m2, ...), and notes a bot found in the owner's other apps, such
+as what was said in a meeting (n1, n2, ...). Today's date is given.
 
 Mail is the record of what actually happened. When a card says something should be sent or done, and mail
 shows the owner sent it afterwards, it is done: never list it as open. A card marked done is done.
@@ -5003,7 +5080,7 @@ def when_said(stamp: float) -> str:
 
 
 def brief_evidence(cards: list[dict], mail: list[dict], record: dict | None = None,
-                   source: str | None = None) -> tuple[list[dict], dict]:
+                   source: str | None = None, notes: list[dict] | None = None) -> tuple[list[dict], dict]:
     """What the model reads, and what each citation points to, for the app."""
     shown, points = [], {}
     if record:
@@ -5031,7 +5108,22 @@ def brief_evidence(cards: list[dict], mail: list[dict], record: dict | None = No
         points[f"m{index}"] = {"kind": "mail", "title": thread["subject"] or "(no subject)", "at": thread["at"],
                                "url": f"https://mail.google.com/mail/?authuser={thread['account']}#all/{thread['id']}",
                                "sent": thread["sent"]}
+    for index, note in enumerate(notes or [], 1):
+        shown.append({"id": f"n{index}", "found": when_said(float(note.get("at") or 0)), "in": app_title(note["kind"]),
+                      "title": note.get("title") or "",
+                      "said": "; ".join(f"{f['label']}: {f['value']}" for f in note.get("fields") or [])[:400]})
+        points[f"n{index}"] = {"kind": "note", "title": note.get("title") or app_title(note["kind"]),
+                               "at": float(note.get("at") or 0), "url": note.get("url")}
     return shown, points
+
+
+def connector_notes(project: dict, now: float | None = None) -> list[dict]:
+    """What bots found about a project through connectors lately, newest first."""
+    now = now or time.time()
+    return sorted([s for s in project.get("sources") or [] if isinstance(s, dict)
+                   and CONNECTOR_KIND.fullmatch(str(s.get("kind") or ""))
+                   and now - float(s.get("at") or 0) < 2 * CONNECTOR_DAYS * 86400],
+                  key=lambda s: -float(s.get("at") or 0))[:8]
 
 
 def write_brief(slug: str, cards: list[dict], post=None) -> None:
@@ -5056,7 +5148,7 @@ def write_brief(slug: str, cards: list[dict], post=None) -> None:
     project = store["projects"].get(slug) or {}
     area = store["areas"].get(project.get("area") or "") or {}
     record = project_record(project, area) if area.get("record") else None
-    shown, points = brief_evidence(cards, mail, record, area.get("record"))
+    shown, points = brief_evidence(cards, mail, record, area.get("record"), connector_notes(project))
     messages = [{"role": "system", "content": BRIEF_INSTRUCTIONS},
                 {"role": "user", "content": json.dumps({
                     "project": project.get("name") or slug, "today": datetime.date.today().strftime("%A %B %-d, %Y"),
@@ -5098,7 +5190,7 @@ def write_brief(slug: str, cards: list[dict], post=None) -> None:
     brief = {"line": " ".join(str(answer.get("line") or "").split())[:300], "information": items("information", False),
              "actions": items("actions", True), "behind": items("behind", False)[:3] if record else [],
              "record_at": (record or {}).get("at"), "at": time.time(), "key": brief_key(cards),
-             "people": people, "mail": len(mail)}
+             "notes_at": notes_at(project), "people": people, "mail": len(mail)}
     try:
         prepare_actions(slug, brief, cards)
     except Exception as error:
@@ -5120,7 +5212,7 @@ def write_brief(slug: str, cards: list[dict], post=None) -> None:
 
 PREPARE_HOURS = (7, 21)
 PREPARE_PER_DAY = 10
-PREPARE_ASK = """[Note from Hermit] Prepare these for me to approve, for the project "{project}" in {area}. Send nothing, change nothing and contact no one: make each one a card I can approve with one tap, with subject "{project}".
+PREPARE_ASK = """[Note from Hermit] Prepare these for me to approve, for the project "{project}" in {area}. Send nothing, change nothing and contact no one: make each one a card I can approve with one tap, with subject "{project}".{where}
 - A reply or a nudge: a Mail card to the person, with To, Subject and the whole body in my voice (reply_to_message_id when it answers a thread), and a Send button.
 - A CRM change: a card naming the record, each field's current value and the new one, and an Approve button whose message tells you to make exactly that change and then attach the row again with hermit_project (action source, primary, its fields as the row now has them).
 - A meeting: an invite card for a time my calendar has free.
@@ -5132,7 +5224,8 @@ Open items:
 
 def prepare_key(slug: str, item: dict) -> str:
     """An open item by what it rests on, so rewording in the next brief doesn't prepare it twice."""
-    refs = sorted(e.get("url") or f"{e.get('profile')}:{e.get('message')}" for e in item.get("evidence") or [])
+    refs = sorted(e.get("url") or (f"{e.get('profile')}:{e.get('message')}" if e.get("message") else str(e.get("title")))
+                  for e in item.get("evidence") or [])
     return hashlib.sha256("|".join([slug, *refs, *([f"field:{item['field']}"] if item.get("field") else [])]).encode()).hexdigest()[:16]
 
 
@@ -5183,8 +5276,10 @@ def prepare_actions(slug: str, brief: dict, cards: list[dict], post=profile_api,
         lines = "\n".join(f"- {item['text']} (from: " + "; ".join(
             f"{e['title']}, {datetime.datetime.fromtimestamp(e['at']).strftime('%b %-d')}" for e in item["evidence"]) + ")"
             for item in group)
+        where = area_apps_note(area, profile)
         status = post(profile, "POST", "/v1/runs", {"input": PREPARE_ASK.format(
-            project=project.get("name") or slug, area=area["name"], items=lines), "session_id": target})
+            project=project.get("name") or slug, area=area["name"], items=lines,
+            where=f" {where}" if where else ""), "session_id": target})
         if 200 <= status < 300:
             asked += group
             print(f"projects: asked {profile} to prepare {len(group)} for {slug}", flush=True)
@@ -5198,6 +5293,70 @@ def prepare_actions(slug: str, brief: dict, cards: list[dict], post=profile_api,
                 marks[prepare_key(slug, item)] = now
             write_json(PROJECTS, store)
     return len(asked)
+
+
+def notes_at(project: dict) -> float | None:
+    """When a bot last found something about the project through a connector, so a brief is written again."""
+    return max((float(n.get("at") or 0) for n in connector_notes(project)), default=None)
+
+
+# A nudge: the owner asks a bot something from a project or area page. It goes into the bot's Bot Chat with
+# what the bot needs to know about the page, and its cards come back to the page by their subject.
+NUDGE_ASK = """[Note from Hermit] I'm asking this from {page} in the Hermit app:
+"{text}"
+{context}
+Answer here. Put anything for me to see, decide or approve on a card{subject}, so it shows on that page too. Send nothing, change nothing and contact no one unless I approve a card that says to."""
+
+
+def nudge(fields: dict, post=profile_api) -> dict:
+    """Sends the owner's words to a bot about one project or area. Returns the bot and its chat."""
+    text = " ".join(str(fields.get("text") or "").split())[:1000]
+    if not text:
+        raise VoiceError("Say what you'd like the bot to do.")
+    store = load_projects()
+    name = " ".join(str(fields.get("project") or "").split())[:60]
+    slug = project_slug(subject_slug(name), store) if subject_slug(name) else ""
+    project = store["projects"].get(slug) or ({"name": name} if slug else None)
+    area_slug = (project or {}).get("area") if project else area_of(fields.get("area"), store)
+    area = store["areas"].get(area_slug or "") or {}
+    if not project and not area:
+        raise VoiceError("Which project or area?")
+    profile = str(fields.get("bot") or "")
+    if profile not in homes():
+        profile = next((b for b in [*(area.get("bots") or []), *((project or {}).get("bots") or [])] if b in homes()), "")
+    if not profile:
+        raise VoiceError("Choose a bot to ask.")
+    target = bot_chat_session(profile)
+    if not target:
+        raise VoiceError("That bot has no Bot Chat yet. Open it once, then try again.")
+    context = []
+    if project:
+        context.append(f'It\'s about the project "{project["name"]}"' + (f' in my {area["name"]} area.' if area else "."))
+        if project.get("stage"):
+            context.append(f"Its stage: {project['stage']}.")
+        record = project_record(project, area) if area.get("record") else None
+        if record and record.get("url"):
+            context.append(f"Its row in {area['record']}: {record['url']}")
+    else:
+        names = [p["name"] for p in connector_projects(area_slug, store)]
+        context.append(f'It\'s about my {area["name"]} area' + (f", whose live projects are {and_list(names)}." if names else "."))
+    if area.get("about"):
+        context.append(f"The area: {area['about']}")
+    if area.get("project_is"):
+        context.append(f"A project there is {area['project_is']}.")
+    if area.get("record") and not project:
+        context.append(f"Its projects' truth is kept in {area['record']}.")
+    if (where := area_apps_note(area, profile)):
+        context.append(where)
+    subject = (f' with subject "{project["name"]}"' if project
+               else " (when it's about one of the area's projects, give that project's name as its subject)")
+    page = f'the page for "{project["name"]}"' if project else f'the page for my {area["name"]} area'
+    status = post(profile, "POST", "/v1/runs", {"input": NUDGE_ASK.format(
+        page=page, text=text, context="\n".join(context), subject=subject), "session_id": target})
+    if not 200 <= status < 300:
+        raise VoiceError("The bot couldn't take that just now. Try again in a moment.")
+    print(f"projects: nudged {profile} about {slug or area_slug}", flush=True)
+    return {"bot": profile, "session": target}
 
 
 def brief_key(cards: list[dict]) -> str:
@@ -5218,7 +5377,7 @@ def start_brief(slug: str, cards: list[dict], post=None) -> bool:
     store = load_projects()
     record = project_record(project, store["areas"].get(project.get("area") or ""))
     if done.get("key") == brief_key(cards) and time.time() - float(done.get("at") or 0) < BRIEF_EVERY \
-            and done.get("record_at") == (record or {}).get("at"):
+            and done.get("record_at") == (record or {}).get("at") and done.get("notes_at") == notes_at(project):
         return False
     with summary_lock:
         if slug in briefing:
@@ -5309,7 +5468,7 @@ def clean_area(value: dict) -> dict:
     return {"name": " ".join(str(value.get("name") or "").split())[:40],
             "about": " ".join(str(value.get("about") or "").split())[:200],
             "project_is": " ".join(str(value.get("project_is") or "").split())[:120],
-            "apps": [k for k in value.get("apps") or [] if k in SOURCE_KINDS],
+            "apps": [k for k in value.get("apps") or [] if area_app(k)],
             "stages": stages, "bots": [b for b in value.get("bots") or [] if isinstance(b, str)][:8],
             "quiet_days": quiet if isinstance(quiet, int) and not isinstance(quiet, bool) and 0 <= quiet <= 90
             else AREA_QUIET_DAYS,
@@ -5366,7 +5525,7 @@ def take_proposal(store: dict, raw: dict, by: str) -> None:
         entry["into"] = into
     if kind == "area":
         entry["about"] = " ".join(str(raw.get("about") or "").split())[:200]
-        entry["apps"] = [k for k in raw.get("apps") or [] if k in SOURCE_KINDS]
+        entry["apps"] = [k for k in raw.get("apps") or [] if area_app(k)]
     store["suggestions"] = [x for x in store["suggestions"] if x["id"] != key][-(SUGGESTIONS_KEPT - 1):] + [entry]
 
 
@@ -5484,7 +5643,12 @@ def start_record_read(area_slug: str, every: float = RECORD_EVERY, now: float | 
     lines = "\n".join(f"- {p['name']}" + (f" (its row: {r['url']})" if (r := project_record(p, area)) and r.get("url") else "")
                       for p in due[:20])
     ask = RECORD_ASK.format(record=area["record"], projects=lines)
+    return read_out_of_sight(profile, ask, area_slug, f"read {area['record']} for {len(due)} in {area_slug}", run, wait)
 
+
+def read_out_of_sight(profile: str, ask: str, key: str, label: str, run=subprocess.run, wait: bool = False) -> bool:
+    """Runs one read-only ask on a bot, out of sight, and takes the sources it attached. `key` is already in
+    reading_records, and leaves it when done."""
     def read():
         handle, name = tempfile.mkstemp(prefix="hermit-record.", suffix=".txt")
         query = pathlib.Path(name)
@@ -5498,20 +5662,77 @@ def start_record_read(area_slug: str, every: float = RECORD_EVERY, now: float | 
             if outcome.get("side"):
                 profile_api(profile, "PATCH", f"/api/sessions/{outcome['side']}", {"archived": True})
             take_source_requests()
-            print(f"projects: {profile} read {area['record']} for {len(due)} in {area_slug}: "
-                  f"{'ok' if outcome.get('ok') else 'failed'}", flush=True)
+            print(f"projects: {profile} {label}: {'ok' if outcome.get('ok') else 'failed'}", flush=True)
         except (OSError, subprocess.SubprocessError) as error:
-            print(f"projects: no record read for {area_slug}: {type(error).__name__}", flush=True)
+            print(f"projects: {profile} couldn't {label}: {type(error).__name__}", flush=True)
         finally:
             query.unlink(missing_ok=True)
             with record_lock:
-                reading_records.discard(area_slug)
+                reading_records.discard(key)
 
     if wait:
         read()
     else:
         threading.Thread(target=read, daemon=True).start()
     return True
+
+
+# An area that names a connector, such as meeting transcripts in Wispr Flow, has one of its bots search it for
+# each live project now and then, and attach what matters as sources. The brief reads them with the cards and mail.
+CONNECTOR_EVERY = 6 * 3600
+CONNECTOR_DAYS = 14
+CONNECTOR_PROJECTS = 12
+CONNECTOR_PER_PROJECT = 3
+CONNECTOR_ASK = """[Note from Hermit] Read only. Search {connectors} for what's new about each project below in the last {days} days, such as meeting transcripts and notes. For each project, attach up to {per} items that matter most, newest first, with hermit_project, action source: project (the name exactly as below), app (the connector's name as given here), url (the item's own link, when it has one), title (the meeting or note's name and its date, such as "Acme sync, Dec 3"), and one field labelled Said: one or two plain sentences of what matters for the project (decisions, asks, dates, who owes what). Attach nothing for a project with nothing new, and nothing you aren't sure is about it. Change nothing, contact no one, and make no cards.
+Projects:
+{projects}"""
+
+
+def connector_projects(area_slug: str, store: dict) -> list[dict]:
+    """An area's live projects, most recently changed first."""
+    live = [p for p in store["projects"].values() if p.get("area") == area_slug and not p.get("merged")
+            and p.get("state", "active") in ("focus", "active")]
+    return sorted(live, key=lambda p: -float(p.get("changed") or p.get("created") or 0))[:CONNECTOR_PROJECTS]
+
+
+def connector_bot(area: dict, tools: list[str]) -> tuple[str | None, list[str]]:
+    """The area's bot that reaches most of its connectors, and which. With no bot in the area, any bot that has
+    them."""
+    def reach(profile):
+        return [t for t in tools if t in set(bot_connectors(homes()[profile]))]
+    chosen = [b for b in dict.fromkeys([area.get("record_bot"), *(area.get("bots") or [])]) if b and b in homes()] \
+        or sorted(homes())
+    best = max(chosen, key=lambda b: len(reach(b)), default=None)
+    return (best, reach(best)) if best and reach(best) else (None, [])
+
+
+def start_connector_read(area_slug: str, every: float = CONNECTOR_EVERY, now: float | None = None,
+                         run=subprocess.run, wait: bool = False) -> bool:
+    """Has one of the area's bots search its connectors for its projects, out of sight, when it's due."""
+    now = now or time.time()
+    if not integration_on("subjects"):
+        return False
+    key = f"{area_slug}:connectors"
+    with projects_lock:
+        store = load_projects()
+        area = store["areas"].get(area_slug)
+        tools = [k[4:] for k in (area or {}).get("apps") or [] if CONNECTOR_KIND.fullmatch(k)]
+        if not tools or now - float(store["records_asked"].get(key) or 0) < every:
+            return False
+        projects = connector_projects(area_slug, store)
+        profile, reach = connector_bot(area, tools)
+        if not projects or not profile:
+            return False
+        with record_lock:
+            if key in reading_records:
+                return False
+            reading_records.add(key)
+        store["records_asked"][key] = now
+        write_json(PROJECTS, store)
+    ask = CONNECTOR_ASK.format(connectors=and_list([f"your {connector_title(t)} connector (app \"{t}\")" for t in reach]),
+                               days=CONNECTOR_DAYS, per=CONNECTOR_PER_PROJECT,
+                               projects="\n".join(f"- {p['name']}" for p in projects))
+    return read_out_of_sight(profile, ask, key, f"searched {and_list(reach)} for {len(projects)} in {area_slug}", run, wait)
 
 
 def read_records_due(now: float | None = None) -> None:
@@ -5522,6 +5743,7 @@ def read_records_due(now: float | None = None) -> None:
     for slug, area in load_projects()["areas"].items():
         if area.get("record"):
             start_record_read(slug, now=now)
+        start_connector_read(slug, now=now)
 
 
 def effective_state(project: dict, at: float, store: dict) -> str:
@@ -5617,6 +5839,7 @@ def area_view(name: str) -> dict:
         return {"area": None}
     area = next(a for a in view.get("areas") or [] if a["slug"] == slug)
     start_record_read(slug, every=RECORD_PAGE_EVERY)  # rows not read lately are read while the page is open
+    start_connector_read(slug, every=RECORD_PAGE_EVERY)
     return {"area": area, "projects": [p for p in view["projects"] if p.get("area") == slug],
             "waiting": area_waiting(slug, store),
             "pulse": pulse_items(slug, store), "suggestions": [x for x in view.get("suggestions") or []
@@ -11685,6 +11908,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.guarded(lambda: (answer_suggestion(fields), projects_view())[1])
             if fields.get("wrong"):
                 return self.guarded(lambda: (wrong_item(fields), projects_view())[1])
+            if isinstance(fields.get("nudge"), dict):
+                return self.guarded(lambda: nudge(fields["nudge"]))
             return self.guarded(lambda: change_project(fields))
         if path.startswith("/tidings"):
             data = self.body()

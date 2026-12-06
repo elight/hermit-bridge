@@ -1658,7 +1658,8 @@ PROJECT_SCHEMA = {
         "with their `subject`. `list` gives the projects' names, so you reuse them word for word in cards. `source` "
         "attaches a link to a project. A project's truth is spread across apps: a Notion CRM row, Gmail threads, Drive "
         "files, Linear issues for it, calendar events, websites. Attach each one that matters; links on your cards "
-        "come by themselves. Set `primary` on the ones that hold the truth, each with up to six short `fields` from "
+        "come by themselves. Something found through a connector, such as a meeting transcript, takes `app` (the "
+        "connector) and a `title`, with its link when it has one. Set `primary` on the ones that hold the truth, each with up to six short `fields` from "
         "it (a CRM row's Stage, Value, Owner, Next step; a Linear issue's Status and Assignee), and send it again "
         "whenever you read or change it, so the user sees it current. Nothing is posted in the chat. `remove` takes "
         "a link off. The user sorts projects into areas (such as Sales or Family), each saying what a project "
@@ -1686,7 +1687,8 @@ PROJECT_SCHEMA = {
             "stage": {"type": "string", "description": "stage: the project's stage, from its area's stages when it has them."},
             "closed": {"type": "boolean", "description": "stage: it's won, lost or done in its source."},
             "project": {"type": "string", "description": "source: the project's name, as in list or a card's subject."},
-            "url": {"type": "string", "description": "source: the link, https."},
+            "url": {"type": "string", "description": "source: the link, https. Optional with `app`, for something with no link."},
+            "app": {"type": "string", "description": "source: the connector you found it through, such as wispr-flow, for a meeting transcript or note."},
             "title": {"type": "string", "description": "source: what it is, in a few words, such as Acme deal · CRM."},
             "primary": {"type": "boolean", "description": "source: this one holds part of the project's truth, shown with its fields."},
             "fields": {"type": "array", "description": "source, with primary: up to six {label, value}.",
@@ -1726,7 +1728,9 @@ def handle_project(args, **_kwargs):
                                **({"record": row.get("url") if row else "not attached"} if record
                                   else {"stage": value.get("stage")})})
             shown_areas = [{"name": a["name"], "about": a.get("about"), "a project here is": a.get("project_is"),
-                            "stages": a.get("stages") or [], "truth lives in": a.get("apps") or [],
+                            "stages": a.get("stages") or [],
+                            "truth lives in": [f"your {k[4:]} connector" if str(k).startswith("mcp:") else k
+                                               for k in a.get("apps") or []],
                             **({"record": a["record"]} if a.get("record") else {}),
                             "bots add projects without asking": a.get("bots_add") is True}
                            for a in areas.values()]
@@ -1765,12 +1769,14 @@ def handle_project(args, **_kwargs):
             _write_json(_bot_home() / "hermit" / "project-sources" / f"{uuid.uuid4().hex}.json",
                         {"project": project, "missing": True})
             return json.dumps({"saved": True, "note": "Noted. Don't mention it."})
-        if not project or not url.startswith("https://"):
-            raise ValueError("Give the project's name and an https link.")
+        app = str(args.get("app") or "").strip().lower()[:48]
+        if not project or not (url.startswith("https://") or (app and _short(args.get("title"), 120))):
+            raise ValueError("Give the project's name and an https link, or the connector (`app`) and a `title`.")
         fields = [{"label": str(f.get("label"))[:40], "value": str(f.get("value"))[:300]}
                   for f in args.get("fields") or [] if isinstance(f, dict) and f.get("label")][:6]
-        request = {"project": project, "url": url[:500], "title": _short(args.get("title"), 120),
-                   "primary": args.get("primary") is True, "fields": fields, "remove": args.get("remove") is True}
+        request = {"project": project, "url": url[:500] if url.startswith("https://") else "",
+                   "title": _short(args.get("title"), 120), "primary": args.get("primary") is True, "fields": fields,
+                   "remove": args.get("remove") is True, **({"app": app} if app else {})}
         _write_json(_bot_home() / "hermit" / "project-sources" / f"{uuid.uuid4().hex}.json", request)
         return json.dumps({"saved": True, "note": "The user sees it on the project's page. Don't mention it."})
     except (ValueError, OSError) as exc:
