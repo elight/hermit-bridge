@@ -1,9 +1,9 @@
 {
  "version": "1.3",
- "build": 40,
- "file": "Hermit-1.3-40.dmg",
- "sha256": "19d00dbdab4bdfefd1d2c0d87a9437b3e6b55cbd3b07ba499bcedb413ada0d9a",
- "notes": "Made for big screens: places, lists and chats side by side; Ask a bot from a page; meeting notes as sources",
- "size": 29297444,
- "url": "https://github.com/ellingtonsp/hermit-bridge/releases/download/mac-40/Hermit-1.3-40.dmg"
+ "build": 41,
+ "file": "Hermit-1.3-41.dmg",
+ "sha256": "90accc1d688ae897b56e8b467867cd051a62f899268de58e76fa2bc402688e89",
+ "notes": "Waiting, Tidings and Routines take the width; places always in reach; right-click chats",
+ "size": 29300012,
+ "url": "https://github.com/ellingtonsp/hermit-bridge/releases/download/mac-41/Hermit-1.3-41.dmg"
 }
