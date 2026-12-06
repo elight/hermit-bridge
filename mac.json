@@ -1,9 +1,9 @@
 {
  "version": "1.3",
- "build": 39,
- "file": "Hermit-1.3-39.dmg",
- "sha256": "05fd2509c652519ee48ed1663ad2357ba297e0819bd30718f4c56b0ce108cc31",
- "notes": "Projects (preview), cards that never wait, replies ready to send, hold to talk, and tidied Settings",
- "size": 29072340,
- "url": "https://github.com/ellingtonsp/hermit-bridge/releases/download/mac-39/Hermit-1.3-39.dmg"
+ "build": 40,
+ "file": "Hermit-1.3-40.dmg",
+ "sha256": "19d00dbdab4bdfefd1d2c0d87a9437b3e6b55cbd3b07ba499bcedb413ada0d9a",
+ "notes": "Made for big screens: places, lists and chats side by side; Ask a bot from a page; meeting notes as sources",
+ "size": 29297444,
+ "url": "https://github.com/ellingtonsp/hermit-bridge/releases/download/mac-40/Hermit-1.3-40.dmg"
 }
