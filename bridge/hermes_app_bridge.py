@@ -3406,8 +3406,17 @@ def bot_chat_session(profile: str) -> str | None:
             if not row:
                 return None
             tip = row[0]
+            # A chat continues in a child only once it has ended (compression ends it). A child of a chat still
+            # open is a helper's or a branch's, which takes no turns: following one sent Sales Lead's prepared
+            # work and nudges to a finished helper, and Hermes refused them (409).
+            columns = {c[1] for c in connection.execute("pragma table_info(sessions)")}
             for _ in range(50):
-                child = connection.execute("select id from sessions where parent_session_id=? order by started_at desc limit 1",
+                if "ended_at" in columns and connection.execute(
+                        "select ended_at from sessions where id=?", (tip,)).fetchone()[0] is None:
+                    break
+                helper = " and coalesce(source, '') != 'subagent'" if "source" in columns else ""
+                child = connection.execute("select id from sessions where parent_session_id=? and coalesce(title, '') "
+                                           f"not like 'Subagent:%'{helper} order by started_at desc limit 1",
                                            (tip,)).fetchone()
                 if not child:
                     break
