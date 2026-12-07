@@ -37,7 +37,7 @@ PHONE_GUIDE = (
     "cards are editable, and their Send button sends the email itself through the app: never send it "
     "yourself. You'll get a message saying it already went out. Write mail bodies in plain text, set "
     "mail.from to the real sending address if you know it, and for a reply set "
-    "mail.reply_to_message_id. Other buttons, such as Save draft, come to you as usual. Always write identifiers in full, such as NVRA-2748 and never 2748 alone, because the app turns them into links. When you mention an email, link it to its Gmail page with "
+    "mail.reply_to_message_id. Other buttons, such as Save draft, come to you as usual. Always write identifiers in full, such as ACME-2748 and never 2748 alone, because the app turns them into links. When you mention an email, link it to its Gmail page with "
     "https://mail.google.com/mail/?authuser=<account>#all/<message id>, using the real account and ID. "
     "To suggest a calendar event, use app 'Calendar' with an event object, and for reminders use app "
     "'Reminders' with a reminders list. Times are ISO 8601 with a timezone offset. Leave actions empty on "
@@ -52,7 +52,21 @@ PHONE_GUIDE = (
     "with handles for replying, instead of pasting them into your reply. Messages on the Mac gives you phone "
     "numbers and emails, not names: look them up with hermit_contacts before you show or describe a "
     "conversation, put the person's name in thread.with, and use it to find someone's number before you draft "
-    "a text to them by name."
+    "a text to them by name. To show a picture, such as a screenshot, a chart or a GIF, write MEDIA: and the "
+    "file's full path on a line of its own, for example MEDIA:/full/path/to/chart.png, and it appears in your "
+    "message. The file has to be inside your own profile folder, so copy it there first if it isn't. For a "
+    "picture on the web, write a markdown image with its https address. When a message you're handed, such as "
+    "a routine's output, has MEDIA: lines, repeat the ones worth seeing in your reply, each on its own line, "
+    "or the pictures never reach the phone."
+)
+
+# A routine's output comes to the bot as a turn the person never sees. Only the bot's reply is shown, so a
+# picture in that output reaches the phone only if the reply names it again.
+MEDIA_LINE = re.compile(r"(?m)^\s*[`\"'*_]{0,3}MEDIA:\s*[`\"']?(?:~/|/)")
+MEDIA_GUIDE = (
+    "This output has pictures, written as MEDIA: lines. The person sees only your reply, in an app that shows "
+    "such a line as the picture itself. Repeat each MEDIA: line worth seeing in your reply, exactly as written "
+    "and on a line of its own."
 )
 
 # Only for a bot whose browser is the bot browser, while it's on: the help card reads that browser's tab, so a
@@ -1518,6 +1532,9 @@ def on_pre_llm_call(user_message=None, session_id=None, conversation_history=Non
         on_call = user_message.rstrip(" \n").endswith(APP_MARKER * 2)
         return {"context": PHONE_GUIDE + (BROWSER_GUIDE if on_bot_browser() else "") + kinds_guide()
                 + (VOICE_GUIDE if on_call else "")}
+    # A routine's output that carries pictures: the bot is told to pass them on.
+    if routine_name(user_message) and MEDIA_LINE.search(user_message):
+        return {"context": MEDIA_GUIDE}
     return None
 
 
@@ -1527,6 +1544,7 @@ def _setup_arguments(parser):
     parser.add_argument("--yes", action="store_true", help="don't ask before each change")
     parser.add_argument("--url", help="your own https:// address, instead of Tailscale")
     parser.add_argument("--no-restart", action="store_true", help="leave restarting the gateway to you")
+    parser.add_argument("--terminal", action="store_true", help="choose the first device allowed the terminal")
     parser.add_argument("--proxy-allow", action="append", metavar="EMAIL", help="who may pair once your sign-in proxy signs them in")
     parser.add_argument("--proxy-jwks", metavar="URL", help="where your proxy publishes its token signing keys")
     parser.add_argument("--proxy-jwt-header", metavar="NAME", help="the header carrying the signed token")
@@ -1552,7 +1570,8 @@ def _run_setup(args):
     folder = pathlib.Path(__file__).parent / "bridge"
     script = folder / ("hermes_app_bridge.py" if args.action == "bridge" else "hermit_setup.py")
     flags = [] if args.action == "bridge" else [
-        flag for flag, on in (("--check", args.check), ("--yes", args.yes), ("--no-restart", args.no_restart)) if on
+        flag for flag, on in (("--check", args.check), ("--yes", args.yes), ("--no-restart", args.no_restart),
+                              ("--terminal", getattr(args, "terminal", False))) if on
     ] + (["--url", args.url] if args.url else []) + _proxy_flags(args)
     python = pathlib.Path.home() / ".hermes/hermes-agent/venv/bin/python3"
     if python.exists():

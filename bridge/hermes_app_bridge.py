@@ -190,13 +190,18 @@ watchers: dict[str, "Watcher"] = {}
 lock = threading.Lock()
 
 
+# What Hermes takes for a profile's name. A folder called anything else isn't a bot, however complete it is
+# inside. A backup copy named "sales.bak-2026-01-01" was offered as one, and every app showed "not found".
+PROFILE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+
+
 def homes() -> dict[str, pathlib.Path]:
     found = {"default": HOME}
     folder = HOME / "profiles"
     # A Hermes with only its default bot has no profiles folder at all.
     for path in sorted(folder.iterdir()) if folder.is_dir() else []:
         # Tidings has a bot of its own behind the feed. It isn't one of yours to chat with.
-        if (path / ".env").exists() and path.name != TIDINGS:
+        if PROFILE_NAME.fullmatch(path.name) and (path / ".env").exists() and path.name != TIDINGS:
             found[path.name] = path
     return found
 
@@ -366,9 +371,14 @@ def new_device(name: str) -> tuple[str, str]:
         state = load_access()
         state["devices"][device] = {"name": clipped(" ".join(str(name or "").split()) or "A device", 60),
                                     "hash": key_hash(token), "made": time.time(), "seen": time.time()}
-        # The oldest go when there are too many, so the list can't grow for ever.
-        newest = sorted(state["devices"].items(), key=lambda item: float(item[1].get("seen") or 0), reverse=True)
-        state["devices"] = dict(newest[:DEVICES_KEPT])
+        # The oldest go when there are too many, so the list can't grow for ever. A device the terminal is
+        # allowed on never goes this way, and nor does this new one: pairing codes are easy to come by, and
+        # enough new devices used to push the owner's phone out and leave nobody allowed.
+        held = {item for item, entry in state["devices"].items() if entry.get("terminal") is True} | {device}
+        newest = sorted((item for item in state["devices"].items() if item[0] not in held),
+                        key=lambda item: float(item[1].get("seen") or 0), reverse=True)
+        kept = {item for item, _ in newest[:max(0, DEVICES_KEPT - len(held))]} | held
+        state["devices"] = {item: entry for item, entry in state["devices"].items() if item in kept}
         save_access(state)
     print(f"access: a key made for {state['devices'][device]['name']!r}", flush=True)
     return device, token
@@ -412,20 +422,37 @@ def terminal_devices() -> set[str]:
     return {device for device, entry in load_access()["devices"].items() if entry.get("terminal") is True}
 
 
+TERMINAL_FIRST = "hermes hermit setup --terminal"
+
+
 def can_approve_terminal(device: str | None) -> bool:
-    """A device the terminal is allowed on can allow it on others. Before any is, the first to ask allows
-    itself, so a newly paired device, from a bot's pairing code or a leaked key, never gets a shell on its own."""
-    if device is None:
-        return False
-    allowed = terminal_devices()
-    return device in allowed or not allowed
+    """A device the terminal is allowed on can allow it on others, and nothing else can. A newly paired
+    device, from a bot's pairing code or a leaked key, never gets a shell on its own. The first used to
+    allow itself, which let any device do it whenever none was allowed: before the owner got to it, or once
+    the allowed ones had gone. The first is now chosen at the computer, by `allow_terminal_here`."""
+    return device is not None and device in terminal_devices()
+
+
+def allow_terminal_here(device: str) -> str:
+    """Setup's side of it, run by someone at this computer: no device asks, so there's none to check."""
+    with access_lock:
+        state = load_access()
+        if device not in state["devices"]:
+            raise KeyError(device)
+        state["devices"][device]["terminal"] = True
+        save_access(state)
+    name = str(state["devices"][device].get("name") or "A device")
+    print(f"access: terminal allowed for {name!r}, at this {host_word()}", flush=True)
+    return name
 
 
 def set_terminal_device(asking: str, device: str, on: bool) -> None:
     with access_lock:
         state = load_access()
         allowed = {item for item, entry in state["devices"].items() if entry.get("terminal") is True}
-        if not (asking in allowed or (not allowed and device == asking)):
+        if not allowed:
+            raise PermissionError(f"No device may use the terminal yet. On your {host_word()}, run: {TERMINAL_FIRST}")
+        if asking not in allowed:
             raise PermissionError("Allow the terminal from a device it's already allowed on.")
         if device not in state["devices"]:
             raise KeyError(device)
@@ -2626,7 +2653,7 @@ HIT_OPEN, HIT_CLOSE = "\u27e6", "\u27e7"  # around each match in a snippet; rare
 
 def tidy_snippet(snippet: str) -> str:
     """Reads like the chat: link text without its address, and none of the app's hidden notes."""
-    text = snippet.replace(APP_MARKER, "").replace("[Spoken summary]", "")
+    text = without_media(snippet.replace(APP_MARKER, "").replace("[Spoken summary]", ""))[0]
     text = re.sub(r"\[([^\]]*)\]\([^)]*\)?", r"\1", text)
     return " ".join(text.split())
 
@@ -2722,6 +2749,8 @@ def terminal_refusal(header: str | None) -> str:
     if not integration_on("terminal"):
         return "Turn on Terminal in Settings, under Integrations."
     if token.startswith(DEVICE_PREFIX) and authorized(header):
+        if not terminal_devices():
+            return f"No device may use the terminal yet. On your {host_word()}, run: {TERMINAL_FIRST}"
         return "Allow the terminal on this device in Settings, under Devices."
     return "The terminal needs this device's own key."
 
@@ -6387,7 +6416,7 @@ def voice_chat(home: pathlib.Path, session_id: str) -> str | None:
         return None
     picked, used = [], 0
     for role, content in rows:
-        text = " ".join(str(content).replace(APP_MARKER, "").replace("[Spoken summary]", "").split())
+        text = " ".join(without_media(str(content).replace(APP_MARKER, "").replace("[Spoken summary]", ""))[0].split())
         if not text or text in SILENT_REPLIES:
             continue
         entry = f"{'Caller' if role == 'user' else 'You'}: " + clipped(text, VOICE_NEWEST_LIMIT if len(picked) < VOICE_NEWEST else VOICE_OLDER_LIMIT)
@@ -8490,26 +8519,65 @@ def signals_state(now: float | None = None) -> dict:
     return {"mail": {key: at for key, at in (saved.get("mail") or {}).items() if isinstance(at, (int, float)) and at > cutoff},
             "calendar": saved.get("calendar") if isinstance(saved.get("calendar"), dict) else None,
             "mailReady": saved.get("mailReady") is True,
+            # When each account was last looked at, so only mail that arrived since then counts as new.
+            "mailLast": {account: at for account, at in (saved.get("mailLast") or {}).items() if isinstance(at, (int, float))},
+            # Senders the owner never wants raised (an address, or @domain for a whole company). Kept as set.
+            "muted": [str(entry).strip().lower() for entry in saved.get("muted") or [] if str(entry).strip()][:200],
             "notified": [at for at in saved.get("notified") or [] if isinstance(at, (int, float)) and at > (now or time.time()) - 86400]}
 
 
+def sender_address(sender: str) -> str:
+    found = re.search(r"<([^<>@\s]+@[^<>\s]+)>", sender) or re.search(r"([^\s<>]+@[^\s<>]+)", sender)
+    return found.group(1).strip().lower() if found else ""
+
+
+def sender_muted(sender: str, muted: list[str]) -> bool:
+    address = sender_address(sender)
+    return bool(address) and any(address == entry or (entry.startswith("@") and address.endswith(entry))
+                                 for entry in muted)
+
+
 def mail_changes(account: str, state: dict, now: float, gog=None) -> list[str]:
-    """New threads in the inbox since the last look, as "from: subject". The first look only notes what's
-    there, so switching this on doesn't bring up a day of old mail."""
+    """Mail that arrived in the inbox since the last look, as "from: subject", one line per thread.
+
+    It reads messages, not threads: a thread only counts when a message in it came in from someone else and
+    arrived since the last look. A draft or the owner's own reply in an old thread doesn't make the thread new,
+    and the sender named is the one who just wrote, not whoever started the thread. Muted senders are skipped.
+    The first look only notes what's there, so switching this on doesn't bring up a day of old mail."""
     gog = gog or run_gog
-    result = gog(["--readonly", "gmail", "search", "in:inbox newer_than:2d", "-a", account, "--max", str(SIGNAL_MAIL_MAX)])
+    result = gog(["--readonly", "gmail", "messages", "search", "in:inbox newer_than:2d -from:me -in:drafts",
+                  "-a", account, "--max", str(SIGNAL_MAIL_MAX)])
     if result.returncode != 0:
         raise RuntimeError(f"gog gmail exit {result.returncode}")
     found = json.loads(result.stdout or "{}")
-    facts = []
-    for thread in found.get("threads") or [] if isinstance(found, dict) else []:
-        key = f"{account}|{thread.get('id')}" if isinstance(thread, dict) else ""
-        if not key or key in state["mail"]:
+    last = state["mailLast"].get(account)
+    state["mailLast"][account] = now
+    first = last is None  # first look for this account (also right after this change): note, don't raise
+    facts, raised = [], set()
+    for message in found.get("messages") or [] if isinstance(found, dict) else []:
+        if not isinstance(message, dict) or not message.get("id"):
+            continue
+        key = f"{account}|{message.get('threadId') or message['id']}|{message['id']}"
+        if key in state["mail"]:
             continue
         state["mail"][key] = now
-        subject = " ".join(str(thread.get("subject") or "").split())
-        sender = " ".join(str(thread.get("from") or "").split())
-        if state["mailReady"] and subject:
+        labels = {str(label).upper() for label in message.get("labels") or []}
+        sender = " ".join(str(message.get("from") or "").split())
+        arrived = message.get("internalDateIso") or ""
+        try:
+            arrived_at = datetime.datetime.fromisoformat(arrived.replace("Z", "+00:00")).timestamp() if arrived else None
+        except ValueError:
+            arrived_at = None
+        if "DRAFT" in labels or "SENT" in labels or sender_address(sender) == account.lower():
+            continue
+        if last is not None and arrived_at is not None and arrived_at < last - 120:
+            continue  # came in before the last look: not new, whatever else changed in its thread
+        if sender_muted(sender, state["muted"]):
+            continue
+        thread = message.get("threadId") or message["id"]
+        subject = " ".join(str(message.get("subject") or "").split())
+        if state["mailReady"] and not first and subject and thread not in raised:
+            raised.add(thread)
             facts.append(clipped(f"New mail from {sender}: {subject}", 240))
     return facts
 
@@ -9812,7 +9880,55 @@ def apns_outcome(output: str) -> tuple[str, str]:
     return status.strip(), reason if isinstance(reason, str) and re.fullmatch(r"[A-Za-z]{1,40}", reason) else ""
 
 
+# What Hermes delivers as an attachment, longest ending first so `.md` never wins over `.markdown`.
+MEDIA_IMAGES = ("png", "jpg", "jpeg", "gif", "webp", "heic")
+MEDIA_ENDINGS = sorted(MEDIA_IMAGES + (
+    "bmp", "tiff", "svg", "mp4", "mov", "avi", "mkv", "webm", "3gp", "mp3", "m2a", "wav", "ogg", "opus", "m4a", "flac",
+    "pdf", "docx", "doc", "odt", "rtf", "txt", "md", "markdown", "log", "epub", "xlsx", "xls", "ods", "csv", "tsv",
+    "json", "xml", "yaml", "yml", "kmz", "kml", "geojson", "gpx", "pptx", "ppt", "odp", "key", "zip", "tar", "gz",
+    "tgz", "bz2", "xz", "7z", "rar", "apk", "ipa", "html", "htm"), key=len, reverse=True)
+# Hermes's own rule for a `MEDIA:<path>` tag (MEDIA_TAG_CLEANUP_RE), without Windows paths. The app has the same
+# one in MessageMedia.swift, where the tag becomes a picture in the message.
+MEDIA_TAG = re.compile(
+    r"""[`"'*_]{0,3}MEDIA:\s*(`[^`\n]+?`|"[^"\n]+?"|'[^'\n]+?'|(?:~/|/)\S+?(?:[^\S\n]+\S+?)*?\.(?i:%s))"""
+    r"""(?=[\s`"'*_,;:)\]}\[]|MEDIA:|\.(?:\s|$)|$)[`"'*_]{0,3}\.?""" % "|".join(MEDIA_ENDINGS))
+MEDIA_NOISE = re.compile(r"!\[[^\]\n]*\]\(\s*data:[^()\s]*\s*\)|\[\[(?:audio_as_voice|as_document)\]\]")
+MARKDOWN_IMAGE = re.compile(r"!\[([^\]\n]*)\]\(\s*(?:<[^>\n]+>|[^()\s<>]+)(?:\s+\"[^\"\n]*\")?\s*\)")
+
+
+def without_media(text: str) -> tuple[str, int]:
+    """A reply's words without the pictures it sent, and how many pictures there were. In the app those are
+    drawn in the message; in a notification, a search result or a call's notes they are only a path, or
+    megabytes of letters where Hermes wrote a picture into the text as data."""
+    pictures = 0
+
+    def tag(match: re.Match) -> str:
+        nonlocal pictures
+        path = match.group(1).strip("`\"' ")
+        if not path.startswith(("/", "~/")):
+            return match.group(0)
+        if path.rsplit(".", 1)[-1].lower() in MEDIA_IMAGES:
+            pictures += 1
+            return ""
+        return path.rsplit("/", 1)[-1]
+
+    def image(match: re.Match) -> str:
+        nonlocal pictures
+        pictures += 1
+        return ""
+
+    text = MEDIA_NOISE.sub("", text)
+    if "MEDIA:" in text:
+        text = MEDIA_TAG.sub(tag, text)
+    if "![" in text:
+        text = MARKDOWN_IMAGE.sub(image, text)
+    return text, pictures
+
+
 def plain_text(text: str) -> str:
+    text, pictures = without_media(text)
+    if pictures and not text.strip():
+        return "Sent a picture" if pictures == 1 else f"Sent {pictures} pictures"
     text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
     text = re.sub(r"[*_`#>]", "", text)
     text = " ".join(text.split())
