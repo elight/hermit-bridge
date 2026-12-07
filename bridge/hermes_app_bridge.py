@@ -8624,8 +8624,9 @@ def mail_changes(account: str, state: dict, now: float, gog=None, about: dict | 
     return facts
 
 
-def owner_replies(account: str, gog) -> dict[str, float]:
+def owner_replies(account: str, gog=None) -> dict[str, float]:
     """When the owner last sent mail in each thread in the past two days, read-only."""
+    gog = gog or run_gog
     result = gog(["--readonly", "gmail", "messages", "search", "in:sent newer_than:2d", "-a", account,
                   "--max", str(SIGNAL_MAIL_MAX)])
     if result.returncode != 0:
