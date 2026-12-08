@@ -85,6 +85,28 @@ VOICE_GUIDE = (
     "No markdown, links or lists in that line, and never say something succeeded until it has."
 )
 
+# Bots answered in prose unless something needed approving, because that was all the guide asked a card for.
+# This asks for a card whenever the answer is a thing to look at, and for one the person can use. Left out when
+# Settings → Cards → Information cards is off.
+CARD_GUIDE = (
+    " Reach for a card whenever the answer is something to look at rather than read: numbers, a status, a "
+    "schedule, a comparison, a list of things, a person, a record, or work you just did. If you're about to "
+    "write three or more bullets of facts, that's a card instead. Build it from blocks (metrics for the "
+    "headline numbers, a list or table for the items, a sparkline for a trend, chips for flags, progress for "
+    "how far along) and fill it with the real details, with names, dates, amounts and links, so the user "
+    "needn't ask a follow-up. Lay it out yourself with app, title and blocks; send kind only for a saved "
+    "design named in this message. Then keep your reply to a sentence or two on what it means, and don't "
+    "repeat the card in prose. Make the card something to use: a button for each likely next step, an input "
+    "block when a step needs a detail from the user, and an id with a Refresh button when it will change. Set "
+    "info: true on every card that isn't a draft, an approval or a question, so its buttons are offers and it "
+    "doesn't sit waiting on the user. When you've done work, show it as an info card: a list of what you did "
+    "with done: true, then what's left. When the answer is a choice the user has to make, whether to do "
+    "something or which of several, don't only advise in prose: show a Question card with the two to four "
+    "real options, the one you'd pick first, and say in its body which you recommend and why in a sentence. "
+    "The user can always type their own answer, so never add an 'Other' option. A short conversational answer "
+    "stays a plain reply: never wrap a sentence or two in a card."
+)
+
 TOOL_NAME = "hermes_card"
 TOOLSET = "hermes_cards"
 MAX_TEXT = 4000
@@ -99,7 +121,9 @@ SCHEMA = {
     "description": (
         "Show the user a rich card in the Hermes iPhone app. Use it for anything the user should see "
         "as an object rather than prose: an email draft to approve (app 'Mail', fields From/To/Cc/Subject, "
-        "body, actions Discard and Send), a calendar event, a document, a ticket. For a draft, body must be "
+        "body, actions Discard and Send), a calendar event, a document, a ticket, and information such as "
+        "numbers, a status, a comparison, a list or what you did, built from blocks with info: true. For a "
+        "draft, body must be "
         "the exact text that would be sent, and internal notes or IDs belong in your reply, not the card. "
         "Showing a card sends nothing. Never perform the action until the user's next message asks for it."
     ),
@@ -232,6 +256,10 @@ SCHEMA = {
                 "Checkout outage. Use the same words every time the same thing comes up, in any chat and from any "
                 "bot, so the owner can see everything about it in one place. Leave it out for a one-off.")},
             "data": {"type": "object", "description": "The values a kind's {{bindings}} read."},
+            "info": {"type": "boolean", "description": (
+                "True for a card that tells rather than asks: a status, numbers, a list, what you did. Its "
+                "buttons are offers, so it doesn't wait on the user. Leave it out for a draft, an approval or "
+                "a question.")},
             "actions": {
                 "type": "array",
                 "description": "Up to 8 buttons with labels of one or two words. The last primary action is the filled button. Style 'option' shows a lettered choice. Use options or buttons on a card, not both.",
@@ -474,6 +502,16 @@ def build_card(args):
         card["actions"] = actions
     if (blocks := build_blocks(args.get("blocks"))):
         card["blocks"] = blocks
+    if args.get("info") is True:
+        # A question, a draft to send and a page to type into wait on the owner whatever the bot calls them.
+        # Dropped quietly: refusing cost a model a second try for a card that was otherwise right.
+        asks = app == "Question" or any(a["style"] == "option" for a in actions)
+        # A draft is mail addressed to someone. A Mail card without that, such as what was done in an inbox,
+        # informs like any other: taking it for a draft left it waiting as "Draft ready".
+        draft = app.lower() in ("mail", "email", "gmail") and any(a.get("message") for a in actions) \
+            and ("mail" in card or any(f["label"].lower() == "to" for f in fields))
+        if not asks and not draft and "browser" not in card and "message" not in card:
+            card["info"] = True
     return card
 
 
@@ -1530,7 +1568,8 @@ def on_pre_llm_call(user_message=None, session_id=None, conversation_history=Non
         # Tells the bridge to watch this turn, so an approval can reach the phone even if the app closes.
         _emit(type="app_turn", session=session_id)
         on_call = user_message.rstrip(" \n").endswith(APP_MARKER * 2)
-        return {"context": PHONE_GUIDE + (BROWSER_GUIDE if on_bot_browser() else "") + kinds_guide()
+        return {"context": PHONE_GUIDE + ("" if _integrations().get("infoCards") is False else CARD_GUIDE)
+                + (BROWSER_GUIDE if on_bot_browser() else "") + kinds_guide()
                 + (VOICE_GUIDE if on_call else "")}
     # A routine's output that carries pictures: the bot is told to pass them on.
     if routine_name(user_message) and MEDIA_LINE.search(user_message):

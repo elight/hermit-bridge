@@ -18,6 +18,7 @@ sort of card again and again.
 | --- | --- |
 | Something to read at a glance | Blocks only: metrics, a list or table, a sparkline |
 | To act on it | Add buttons: a `message` back to you, a `url`, or a `call` to a connector tool |
+| To know something, with next steps on offer | The same, with `"info": true`, so it doesn't sit in Waiting on You |
 | To enter or choose something first | Add `input` blocks, and read them in a button as `{{input.<id>}}` |
 | It to change while they watch | Give each card an `id`, and send it again with the same `id` |
 | A mini app with its own screen | That's a mini app, not a card: see the mini-apps skill |
@@ -82,6 +83,13 @@ At most 8, with labels of one or two words. The last `primary` one is the filled
   `done` to the short status the card shows afterwards, and `show: true` when it's a read whose answer the
   user wants to see. Set `confirm: false` only for harmless reads. The user can turn these buttons off in
   Settings → Integrations → Card actions; if a tap tells you that, say so plainly.
+
+## Telling or asking
+
+A card with a `message` button waits on the user until they answer it: it shows in Waiting on You, in the
+tray above the composer and in the count on Home. That's right for a draft, an approval or a question, and
+wrong for a dashboard whose buttons are only offers. Put `"info": true` in the template of any design that
+tells rather than asks.
 
 ## Keeping a card fresh
 

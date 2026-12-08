@@ -146,9 +146,9 @@ SIGNALS_STATE = STATE / "signals.json"
 MAC_INTEGRATIONS = ("messagesRead", "notes")
 # Switches an app that doesn't know them yet leaves as they were, so an older copy can't turn one off.
 KEPT_INTEGRATIONS = ("recaps", "macCalls", "macDictation", "dictationTidy", "terminal", "cardActions", "botBrowser",
-                     "subjects", "cardHelpers", "prepareWork")
+                     "subjects", "cardHelpers", "prepareWork", "infoCards")
 # Switches that are on until someone turns them off.
-ON_UNLESS_OFF = ("macCalls", "macDictation", "dictationTidy", "cardHelpers", "prepareWork")
+ON_UNLESS_OFF = ("macCalls", "macDictation", "dictationTidy", "cardHelpers", "prepareWork", "infoCards")
 # Works for anyone. Rules for your own workspaces go in links.json.
 BASE_LINK_RULES = [{"pattern": r"\b([\w.-]+/[\w.-]+)#(\d+)\b", "url": "https://github.com/$1/issues/$2"}]
 WORKING_SECONDS = 180
@@ -3639,7 +3639,8 @@ def card_need(content: str | None) -> dict | None:
         # Something to type into the bot browser waits like a question until it's entered.
         # The browser notice settles it, but only the newest browser card before the notice (session_counts).
         return {"kind": "card", "title": str(card.get("title") or "")[:120], "answers": []}
-    if not actions:
+    if not actions or card.get("info") is True:
+        # A card that tells rather than asks: its buttons are offers, so it waits on no one.
         return None
     if str(card.get("app") or "").lower() in ("mail", "email", "gmail"):
         kind = "draft"
