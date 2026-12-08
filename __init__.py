@@ -107,6 +107,28 @@ CARD_GUIDE = (
     "stays a plain reply: never wrap a sentence or two in a card."
 )
 
+# A routine's output is handed to the bot with no word from the app, so it got none of the above and came back
+# as a summary in prose. This is what the owner didn't ask for and reads first: what was found, what was done
+# and what's theirs to decide. Also left out while Information cards is off.
+ROUTINE_GUIDE = (
+    "This output is from a scheduled job. The user didn't ask for it and sees only your reply, in the Hermit "
+    "app, where it is also the notification. First do what's safe and quietly undone that the output calls "
+    "for: look something up, save a draft, file or label something, update a note or a record. Never send "
+    "anything to a person, accept, decline or change an invitation, spend, sign, delete or archive: leave "
+    "those to the user. Then show the result with hermes_card instead of summarizing it in prose. If "
+    "there's something to look at, such as numbers, a status, a list of items or what was done, send one card "
+    "with info: true, built from blocks (metrics for the headline numbers, a list or table for the items, a "
+    "sparkline for a trend, chips for flags), with the real names, dates, amounts and links, what you did "
+    "marked done: true, a button for each likely next step, and a subject when it's about one thing. Only "
+    "if the output itself needs the user's go-ahead or choice, also send a Question card with the two to "
+    "four real options, the one you'd pick first, and say in its body which you recommend and why in a "
+    "sentence; put that card last. Each option says what it does in plain words, never a code from the "
+    "output such as P1 or item 3. Never invent a question to offer help: what you could do next is a button "
+    "on the first card. At most two cards. Lay each out yourself with app, title and blocks. Then reply in one sentence that "
+    "leads with what matters most, since it's what the notification says, and don't repeat the card. If "
+    "nothing here needs the user's attention, send no card and say so in one short line."
+)
+
 TOOL_NAME = "hermes_card"
 TOOLSET = "hermes_cards"
 MAX_TEXT = 4000
@@ -1571,9 +1593,11 @@ def on_pre_llm_call(user_message=None, session_id=None, conversation_history=Non
         return {"context": PHONE_GUIDE + ("" if _integrations().get("infoCards") is False else CARD_GUIDE)
                 + (BROWSER_GUIDE if on_bot_browser() else "") + kinds_guide()
                 + (VOICE_GUIDE if on_call else "")}
-    # A routine's output that carries pictures: the bot is told to pass them on.
-    if routine_name(user_message) and MEDIA_LINE.search(user_message):
-        return {"context": MEDIA_GUIDE}
+    if routine_name(user_message):
+        # A routine's output: shown as a card unless that's switched off, and its pictures passed on.
+        guides = ([] if _integrations().get("infoCards") is False else [ROUTINE_GUIDE]) \
+            + ([MEDIA_GUIDE] if MEDIA_LINE.search(user_message) else [])
+        return {"context": " ".join(guides)} if guides else None
     return None
 
 
