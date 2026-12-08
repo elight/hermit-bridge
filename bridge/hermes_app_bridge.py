@@ -132,6 +132,9 @@ INTEGRATIONS = STATE / "integrations.json"
 # What Hermit may watch on its own, without being asked: each source and each bot's connectors. All off
 # until the owner turns one on, and only a device's own key can turn one on. See WATCH_SOURCES.
 WATCHING = STATE / "watching.json"
+# Which signed-in Google accounts the bridge may use (mail watch, calendar, meeting prep, invites). A JSON
+# list of addresses. Missing means all of them. Kept in its own file so no other state save can drop it.
+GOOGLE_ACCOUNTS = STATE / "google-accounts.json"
 # "What to look out for": the owner's own words, and lines bots proposed that the owner accepted. Every proactive
 # run reads it. Bots propose through the plugin's hermit_watch tool; see watch_guide_state.
 WATCH_GUIDE = STATE / "watch-guide.json"
@@ -6204,7 +6207,21 @@ def calendar_accounts() -> list[str]:
         return []
     if result.returncode != 0:
         raise RuntimeError(f"gog couldn't list accounts: exit {result.returncode}")
-    return [account["email"] for account in json.loads(result.stdout).get("accounts", []) if account.get("email")]
+    signed_in = [account["email"] for account in json.loads(result.stdout).get("accounts", []) if account.get("email")]
+    allowed = allowed_google_accounts()
+    return signed_in if allowed is None else [email for email in signed_in if email.lower() in allowed]
+
+
+def allowed_google_accounts() -> set[str] | None:
+    """The owner's list of accounts the bridge may use, or None for all. A list that can't be read allows
+    none, so a broken file never widens what the bridge reads."""
+    if not GOOGLE_ACCOUNTS.exists():
+        return None
+    try:
+        listed = read_json(GOOGLE_ACCOUNTS)
+    except (OSError, ValueError):
+        return set()
+    return {str(email).strip().lower() for email in listed if str(email).strip()} if isinstance(listed, list) else set()
 
 
 def found_in(value, name: str) -> str | None:
