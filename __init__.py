@@ -1491,7 +1491,8 @@ def on_stream_end(session_id=None, **_kwargs):
 
 # Switches in the app's Settings → Integrations, saved here by the Mac bridge. Missing means off.
 INTEGRATIONS = Path.home() / ".hermes" / "app-bridge" / "integrations.json"
-# What reaches Messages or Notes on the Mac. This catches ordinary use, the way the skills work.
+# What reaches Messages or Notes on the Mac, scanned only in the plugin's own bridge calls
+# (APP_TOOLS below). This catches ordinary use, the way the skills work.
 # It isn't a sandbox: a bot with a terminal could still find another way in.
 GUARDED = {
     "messagesRead": (re.compile(r"\bimsg\b|chat\.db|Library/Messages", re.IGNORECASE), "Messages"),
@@ -1506,8 +1507,15 @@ def _integrations():
         return {}
 
 
-def blocked(args):
-    """A message for the model if this call reaches something the user has turned off, otherwise None."""
+def blocked(args, tool_name=None):
+    """A message for the model if this call reaches something the user has turned off, otherwise None.
+
+    Only the plugin's own bridge calls (APP_TOOLS, defined with the tool names below) are scanned:
+    they're what this plugin carries to the user's devices. Every other tool is the bot's own
+    workspace — scanning its args for guarded words refused ordinary file, shell and search work
+    fleet-wide whenever a grant sat off, for a net that was never a sandbox (see GUARDED above)."""
+    if tool_name not in APP_TOOLS:
+        return None
     text = json.dumps(args) if not isinstance(args, str) else args
     allowed = _integrations()
     for key, (pattern, app) in GUARDED.items():
@@ -1520,7 +1528,7 @@ def blocked(args):
 def on_pre_tool_call(tool_name=None, args=None, session_id=None, **_kwargs):
     if tool_name in (TOOL_NAME, KIND_TOOL):
         return None
-    if (reason := blocked(args)):
+    if (reason := blocked(args, tool_name)):
         return {"action": "block", "message": reason}
     _emit(type="tool", session=session_id, tool=tool_name, detail=str(args)[:MAX_DETAIL])
     return None
@@ -2144,6 +2152,13 @@ def handle_browser_help(args, **_kwargs):
             "You'll get 'Entered it in the browser' or 'Done in the browser'; then look at the page again.")})
     except Exception as exc:
         return json.dumps({"error": str(exc) or type(exc).__name__})
+
+
+# The plugin's own tool calls whose work the bridge carries to the user's devices. These are the
+# only calls that can reach what GUARDED protects, so blocked() scans no other tool's args. The
+# two card tools are exempt in the hook itself: their text is shown to the user, never acted on.
+APP_TOOLS = frozenset({STATUS_TOOL, CONTACTS_TOOL, BAR_TOOL, APP_TOOL, WATCH_TOOL, PROJECT_TOOL,
+                       DEVICE_TOOL, RING_TOOL, BROWSER_HELP_TOOL})
 
 
 def register(ctx):
