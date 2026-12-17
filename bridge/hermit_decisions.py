@@ -1,0 +1,300 @@
+"""Profile-local durable cards. Transcript rows are aliases, never lifecycle owners.
+
+Only stdlib: the bridge and plugin use the same SQLite transactions across processes.
+This store never executes a card action.
+"""
+from contextlib import contextmanager
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+import time
+import uuid
+
+TERMINAL = {'answered', 'dismissed', 'superseded', 'expired'}
+
+
+def canonical(card):
+    return json.dumps({k: v for k, v in card.items() if k != 'decision'}, sort_keys=True, separators=(',', ':'))
+
+
+def asking(card):
+    return bool(card.get('browser') or card.get('message') or
+                (not card.get('info') and any(a.get('message') for a in card.get('actions', []))))
+
+
+class DecisionStore:
+    def __init__(self, home):
+        self.path = Path(home) / 'hermit' / 'decisions.sqlite3'
+
+    @contextmanager
+    def db(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(self.path, timeout=10)
+        self.path.chmod(0o600)
+        db.row_factory = sqlite3.Row
+        try:
+            db.executescript('''
+                CREATE TABLE IF NOT EXISTS identity (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS decisions (
+                    session TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL,
+                    state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', replacement TEXT,
+                    created REAL NOT NULL, updated REAL NOT NULL, managed INTEGER NOT NULL,
+                    PRIMARY KEY(session,id));
+                CREATE TABLE IF NOT EXISTS revisions (
+                    session TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL,
+                    payload TEXT NOT NULL, fingerprint TEXT NOT NULL, state TEXT NOT NULL,
+                    created REAL NOT NULL, PRIMARY KEY(session,id,revision),
+                    UNIQUE(session,id,fingerprint));
+                CREATE TABLE IF NOT EXISTS aliases (
+                    session TEXT NOT NULL, row_id TEXT NOT NULL, id TEXT NOT NULL,
+                    revision INTEGER NOT NULL, PRIMARY KEY(session,row_id));
+                CREATE TABLE IF NOT EXISTS cursors (session TEXT PRIMARY KEY, row_id INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS claims (session TEXT NOT NULL, id TEXT NOT NULL,
+                    revision INTEGER NOT NULL, label TEXT NOT NULL, PRIMARY KEY(session,id,revision));
+            ''')
+            db.execute('BEGIN IMMEDIATE')
+            db.execute("INSERT OR IGNORE INTO identity VALUES ('namespace', ?)", (uuid.uuid4().hex,))
+            self.namespace = db.execute("SELECT value FROM identity WHERE key='namespace'").fetchone()[0]
+            yield db
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def token(self, ident, revision, session):
+        namespace = hashlib.sha256((self.namespace + "\0" + session).encode()).hexdigest()[:20]
+        return f'decision:{namespace}:{ident}:{revision}'
+
+    def _resolve(self, db, session, ref):
+        if str(ref).startswith('decision:'):
+            parts = str(ref).split(':')
+            if len(parts) != 4 or not parts[3].isdigit():
+                raise ValueError('Unknown decision')
+            ident, revision = parts[2], int(parts[3])
+            if str(ref) != self.token(ident, revision, session):
+                raise ValueError('Unknown decision in this profile or session')
+        else:
+            alias = db.execute('SELECT id,revision FROM aliases WHERE session=? AND row_id=?', (session, str(ref))).fetchone()
+            if alias:
+                ident, revision = alias
+            else:
+                row = db.execute('SELECT id,revision FROM decisions WHERE session=? AND id=?', (session, str(ref))).fetchone()
+                if not row:
+                    raise ValueError('Unknown decision in this session')
+                ident, revision = row
+        row = db.execute('SELECT * FROM decisions WHERE session=? AND id=?', (session, ident)).fetchone()
+        if not row:
+            raise ValueError('Unknown decision in this session')
+        if row['revision'] != revision:
+            raise ValueError('This decision changed. Review its latest version.')
+        return row
+
+    def _card(self, db, row):
+        version = db.execute('SELECT payload FROM revisions WHERE session=? AND id=? AND revision=?',
+                             (row['session'], row['id'], row['revision'])).fetchone()
+        card = json.loads(version[0])
+        if row['managed']:
+            card['decision'] = {'token': self.token(row['id'], row['revision'], row['session']), 'revision': row['revision'],
+                                'state': row['state']}
+        return card
+
+    def _put(self, db, session, card, stamp, managed, row_id=None):
+        if not session or not isinstance(card, dict) or not card.get('app') or not card.get('title'):
+            raise ValueError('A session and complete card are required')
+        payload = canonical(card)
+        fingerprint = hashlib.sha256(payload.encode()).hexdigest()
+        ident = str(card.get('id') or ('auto-' + fingerprint[:32]))
+        if ':' in ident or len(ident) > 200:
+            raise ValueError('Invalid decision id')
+        previous = db.execute('SELECT * FROM decisions WHERE session=? AND id=?', (session, ident)).fetchone()
+        known = db.execute('SELECT revision FROM revisions WHERE session=? AND id=? AND fingerprint=?',
+                           (session, ident, fingerprint)).fetchone()
+        if managed and previous and previous['state'] in TERMINAL | {'working', 'uncertain'}:
+            raise ValueError('This decision is closed. Use a new id for a new decision.')
+        metadata = card.get('decision')
+        if metadata and previous:
+            if not known or metadata.get('token') != self.token(ident, known[0], session):
+                raise ValueError('Conflicting durable revision in transcript')
+        if known:
+            revision = known[0]
+            # A replay of an older revision is an alias, never a rollback.
+        else:
+            revision = previous['revision'] + 1 if previous else 1
+            state = 'open' if asking(card) else 'information'
+            if previous:
+                db.execute("UPDATE revisions SET state='superseded' WHERE session=? AND id=? AND revision=? AND state IN ('open','information')",
+                           (session, ident, previous['revision']))
+            db.execute('INSERT INTO revisions VALUES (?,?,?,?,?,?,?)',
+                       (session, ident, revision, payload, fingerprint, state, stamp))
+            db.execute('INSERT INTO decisions VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(session,id) DO UPDATE SET '
+                       'revision=excluded.revision,state=excluded.state,reason=\'\',replacement=NULL,updated=excluded.updated,managed=max(decisions.managed,excluded.managed)',
+                       (session, ident, revision, state, '', None, stamp, stamp, int(managed)))
+        if row_id is not None:
+            db.execute('INSERT OR IGNORE INTO aliases VALUES (?,?,?,?)', (session, str(row_id), ident, revision))
+        row = db.execute('SELECT * FROM decisions WHERE session=? AND id=?', (session, ident)).fetchone()
+        return self._card(db, row)
+
+    def publish(self, session, card):
+        with self.db() as db:
+            # Give anonymous cards a stable id in the payload, so all display surfaces can deduplicate them.
+            card = dict(card)
+            card.setdefault('id', 'auto-' + hashlib.sha256(canonical(card).encode()).hexdigest()[:32])
+            return self._put(db, session, card, time.time(), True)
+
+    def ingest(self, session, row_id, card, stamp):
+        with self.db() as db:
+            return self._put(db, session, card, stamp, False, row_id)
+
+    def sync(self, home, session):
+        """Incrementally import transcript aliases, including archived rows, without modifying Hermes DB."""
+        path = Path(home) / 'state.db'
+        if not path.exists():
+            return
+        with self.db() as db:
+            cursor = db.execute('SELECT row_id FROM cursors WHERE session=?', (session,)).fetchone()
+            source = sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True, timeout=2)
+            try:
+                rows = source.execute("SELECT id,content,timestamp FROM messages WHERE session_id=? AND id>? "
+                                      "AND tool_name IN ('hermes_card','hermit_browser_help') ORDER BY id",
+                                      (session, cursor[0] if cursor else 0)).fetchall()
+            finally:
+                source.close()
+            for row_id, content, stamp in rows:
+                try:
+                    card = json.loads(content or '{}').get('card')
+                    if isinstance(card, dict):
+                        self._put(db, session, card, float(stamp or 0), False, row_id)
+                except (ValueError, TypeError, AttributeError):
+                    continue
+            if rows:
+                db.execute('INSERT INTO cursors VALUES (?,?) ON CONFLICT(session) DO UPDATE SET row_id=excluded.row_id',
+                           (session, rows[-1][0]))
+
+    def get(self, session, ref):
+        with self.db() as db:
+            row = self._resolve(db, session, ref)
+            return {**dict(row), 'card': self._card(db, row), 'token': self.token(row['id'], row['revision'], row['session'])}
+
+    def managed_cards(self, since):
+        with self.db() as db:
+            rows = db.execute("SELECT * FROM decisions WHERE managed=1 AND (updated>? OR state='open') "
+                              "ORDER BY updated DESC,id", (since,)).fetchall()
+            return [{**dict(row), 'card': self._card(db, row),
+                     'token': self.token(row['id'], row['revision'], row['session'])} for row in rows]
+
+    def list(self, session, state=None):
+        with self.db() as db:
+            rows = db.execute('SELECT * FROM decisions WHERE session=? ORDER BY updated DESC,id', (session,)).fetchall()
+            return [{**dict(row), 'card': self._card(db, row), 'token': self.token(row['id'], row['revision'], row['session'])}
+                    for row in rows if state is None or row['state'] == state]
+
+    def _close(self, db, row, state, reason, replacement=None):
+        if row['state'] == 'working':
+            raise ValueError('This decision is already being handled')
+        if row['state'] in TERMINAL:
+            if row['state'] == state:
+                return
+            raise ValueError('This decision is already closed')
+        values = (state, str(reason)[:500], replacement, time.time(), row['session'], row['id'])
+        db.execute('UPDATE decisions SET state=?,reason=?,replacement=?,updated=? WHERE session=? AND id=?', values)
+        db.execute('UPDATE revisions SET state=? WHERE session=? AND id=? AND revision=?',
+                   (state, row['session'], row['id'], row['revision']))
+
+    def close(self, session, ref, state, reason):
+        if state not in TERMINAL - {'superseded'}:
+            raise ValueError('Invalid decision state')
+        with self.db() as db:
+            self._close(db, self._resolve(db, session, ref), state, reason)
+
+    def supersede(self, session, ref, replacement, reason):
+        with self.db() as db:
+            old, new = self._resolve(db, session, ref), self._resolve(db, session, replacement)
+            if old['id'] == new['id'] or new['state'] != 'open':
+                raise ValueError('Choose a different open replacement decision')
+            self._close(db, old, 'superseded', reason, self.token(new['id'], new['revision'], session))
+
+    def action(self, session, ref, label):
+        with self.db() as db:
+            row = self._resolve(db, session, ref)
+            if row['state'] not in ('open', 'information'):
+                raise ValueError('This decision is closed')
+            card = self._card(db, row)
+            matches = [a for a in card.get('actions', []) if a.get('label') == label]
+            if len(matches) != 1:
+                raise ValueError('The action is missing or ambiguous')
+            return card, matches[0]
+
+    def answers(self, session):
+        with self.db() as db:
+            result = {}
+            rows = db.execute('SELECT * FROM decisions WHERE session=?', (session,)).fetchall()
+            for row in rows:
+                versions = db.execute('SELECT revision,state FROM revisions WHERE session=? AND id=?', (session, row['id'])).fetchall()
+                for version in versions:
+                    if version['state'] not in TERMINAL | {'working', 'uncertain'}:
+                        continue
+                    label = (row['reason'] if row['revision'] == version['revision'] else '') or {
+                        'dismissed': 'Not needed', 'answered': 'Answered', 'superseded': 'Replaced', 'expired': 'Expired',
+                        'working': 'Working', 'uncertain': 'Check result'
+                    }[version['state']]
+                    result[self.token(row['id'], version['revision'], session)] = label
+                    for alias in db.execute('SELECT row_id FROM aliases WHERE session=? AND id=? AND revision=?',
+                                            (session, row['id'], version['revision'])):
+                        result[alias[0]] = label
+            return result
+
+    def claim(self, session, ref, label, answered=False, kind=None):
+        """Accept a decision once across devices/processes before any side effect. A crash stays working."""
+        with self.db() as db:
+            row = self._resolve(db, session, ref)
+            if row['state'] not in ('open', 'information') and not (
+                    answered and row['state'] == 'answered' and row['reason'] == label):
+                raise ValueError('This decision is closed or already being handled')
+            card = self._card(db, row)
+            matches = [a for a in card.get('actions', []) if a.get('label') == label]
+            if len(matches) != 1:
+                raise ValueError('The action is missing or ambiguous')
+            if kind and not matches[0].get(kind):
+                raise ValueError('This button requires a different action handler')
+            try:
+                db.execute('INSERT INTO claims VALUES (?,?,?,?)', (session, row['id'], row['revision'], label))
+            except sqlite3.IntegrityError:
+                raise ValueError('This decision was already accepted; it will not run twice')
+            db.execute("UPDATE decisions SET state='working',reason='' WHERE session=? AND id=?", (session, row['id']))
+            db.execute("UPDATE revisions SET state='working' WHERE session=? AND id=? AND revision=?",
+                       (session, row['id'], row['revision']))
+            return card, matches[0]
+
+    def finish(self, session, ref, success, reason):
+        with self.db() as db:
+            row = self._resolve(db, session, ref)
+            if row['state'] != 'working':
+                return
+            # A failed connector may already have performed a side effect. Do not retry automatically.
+            state = 'answered' if success else 'uncertain'
+            db.execute('UPDATE decisions SET state=?,reason=?,updated=? WHERE session=? AND id=?',
+                       (state, str(reason)[:500], time.time(), session, row['id']))
+            db.execute('UPDATE revisions SET state=? WHERE session=? AND id=? AND revision=?',
+                       (state, session, row['id'], row['revision']))
+
+    def claim_native(self, session, ref, kind):
+        with self.db() as db:
+            row = self._resolve(db, session, ref)
+            if row['state'] not in ('open', 'information'):
+                raise ValueError('This decision is closed or already being handled')
+            card = self._card(db, row)
+            valid = (str(card.get('app', '')).lower() in ('mail', 'email', 'gmail') if kind == 'mail'
+                     else isinstance(card.get(kind), dict))
+            if not valid:
+                raise ValueError('This card does not support that action')
+            try:
+                db.execute('INSERT INTO claims VALUES (?,?,?,?)', (session, row['id'], row['revision'], kind))
+            except sqlite3.IntegrityError:
+                raise ValueError('This decision was already accepted; check its result')
+            db.execute("UPDATE decisions SET state='working',reason='' WHERE session=? AND id=?", (session, row['id']))
+            db.execute("UPDATE revisions SET state='working' WHERE session=? AND id=? AND revision=?",
+                       (session, row['id'], row['revision']))
+

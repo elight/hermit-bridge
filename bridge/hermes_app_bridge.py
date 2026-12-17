@@ -48,6 +48,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import jwt
+from hermit_decisions import DecisionStore
 try:
     import yaml
 except ImportError:
@@ -1049,7 +1050,7 @@ def closed_cards(profile: str, session_id: str) -> set[str]:
     """Cards answered or dismissed in the app, which no longer wait on anyone."""
     prefix = f"{inbox_key(profile, session_id)}:"
     with inbox_lock:
-        return {key.rsplit(":", 1)[1] for key in load_inbox().get("closed", {}) if key.startswith(prefix)}
+        return {key[len(prefix):] for key in load_inbox().get("closed", {}) if key.startswith(prefix)}
 
 
 # The routine the app's Morning brief screen makes. Its notification offers Call, to talk the brief through.
@@ -3222,15 +3223,12 @@ def solo_card_action(profile: str, session_id: str, card_id: str, label: str,
     """The card and its solo button, from the bot's own history, or None when that isn't a solo button there.
     With `helper`, the app chose to run a plain button apart while the bot was busy: any button with a message
     counts, unless the bot pinned it to its chat (`solo: false`)."""
-    database = homes()[profile] / "state.db"
-    if not str(card_id).isdigit() or not database.exists():
-        return None
+    home = homes()[profile]
+    decisions = DecisionStore(home)
+    decisions.sync(home, session_id)
     try:
-        with read_only(database) as connection:
-            row = connection.execute("select content from messages where id=? and session_id=? and tool_name='hermes_card'",
-                                     (int(card_id), session_id)).fetchone()
-        card = json.loads(row[0]).get("card") if row else None
-    except (sqlite3.Error, ValueError, AttributeError, TypeError):
+        card, _ = decisions.action(session_id, card_id, label)
+    except ValueError:
         return None
     for action in (card or {}).get("actions") or []:
         if not (isinstance(action, dict) and action.get("label") == label and action.get("message")) or action.get("call"):
@@ -3328,6 +3326,8 @@ def start_solo(profile: str, session_id: str, card_id: str, label: str, run=subp
             if (job["session"], job["card"], job["label"]) == (session_id, str(card_id), label) \
                     and job["status"] in ("queued", "working"):
                 return solo_view(job)
+        if str(card_id).startswith("decision:"):
+            DecisionStore(homes()[profile]).claim(session_id, card_id, label)
         job = {"id": uuid.uuid4().hex[:12], "profile": profile, "session": session_id, "card": str(card_id),
                "label": label, "title": card.get("title") or "",
                # Taps about the same thing take turns: the bot's own word for it, else the card's project.
@@ -3395,6 +3395,9 @@ def run_solo(job: dict, card: dict, action: dict, run=subprocess.run) -> None:
 def settle_solo(job: dict, send=None) -> None:
     """A run that's over: its card shows what was done, in its own chat too, and when something is left for the
     owner, or it didn't work, the phone says so, so it can be finished."""
+    if str(job["card"]).startswith("decision:"):
+        DecisionStore(homes()[job["profile"]]).finish(job["session"], job["card"], job["status"] == "done",
+                                                    job["label"] if job["status"] == "done" else "Outcome uncertain")
     if job["status"] == "done":
         inbox_close(job["profile"], job["session"], job["card"], "answered", job["label"])
     needs = job.get("needs_you") if job["status"] == "done" else None
@@ -3980,7 +3983,7 @@ def settle_cards(run_check=None) -> int:
                 key = f"{home}:{need['card']}"
                 if key in known or checked >= SETTLE_THREADS:
                     continue
-                card, stamp = card_row(home, need["card"])
+                card, stamp = card_row(home, need["card"], session_id)
                 if not card:
                     continue
                 how = None
@@ -4010,6 +4013,11 @@ def settle_cards(run_check=None) -> int:
                             break
                 if how:
                     known[key] = how | {"checked": time.time()}
+                    if str(need["card"]).startswith("decision:"):
+                        try:
+                            DecisionStore(home).close(session_id, need["card"], "answered", how["how"])
+                        except ValueError:
+                            pass
                     new += 1
     if new:
         cutoff = time.time() - 30 * 86400
@@ -4043,7 +4051,13 @@ def recent_sessions(home: pathlib.Path, days: int) -> list[str]:
         return []
 
 
-def card_row(home: pathlib.Path, row_id: str) -> tuple[dict | None, float]:
+def card_row(home: pathlib.Path, row_id: str, session_id: str | None = None) -> tuple[dict | None, float]:
+    if session_id and str(row_id).startswith("decision:"):
+        try:
+            record = DecisionStore(home).get(session_id, row_id)
+            return record["card"], record["created"]
+        except ValueError:
+            return None, 0.0
     try:
         with read_only(home / "state.db") as connection:
             row = connection.execute("select content, timestamp from messages where id=?", (int(row_id),)).fetchone()
@@ -4078,14 +4092,30 @@ def reply_text(content: str | None) -> str:
 APP_MARKER = "\u2063"
 
 
+def durable_needs(home: pathlib.Path, session_id: str, fresh: bool = False) -> list[dict]:
+    if not (home / "hermit/decisions.sqlite3").exists():
+        return []
+    needs = []
+    for record in DecisionStore(home).list(session_id, "open"):
+        if not record["managed"]:
+            continue
+        card = record["card"]
+        need = card_need(json.dumps({"card": card}))
+        if need:
+            need.pop("answers", None)
+            need.update(card=record["token"], full=card,
+                        fresh=fresh and time.time() - record["updated"] <= FRESH_CARD_SECONDS)
+            needs.append(need)
+    return needs
+
+
 def session_counts(home: pathlib.Path, session_id: str, read_at: float,
                    closed: set[str] | None = None) -> tuple[int, list[dict]]:
-    """Unread replies, and the cards still waiting on you. A card waits until you answer it, dismiss it,
-    or it's a week old. Other messages after it, such as a routine's report, don't count as answers.
-    `closed` holds the card IDs you've answered or dismissed from the app."""
+    """Unread replies and waiting cards. Durable decisions are independent of transcript retention;
+    legacy cards keep answer inference and their seven-day policy. `closed` contains app closures."""
     database = home / "state.db"
     if not database.exists():
-        return 0, []
+        return 0, durable_needs(home, session_id)
     silent = tuple(SILENT_REPLIES)
     marks = ",".join("?" * len(silent))
     try:
@@ -4099,8 +4129,16 @@ def session_counts(home: pathlib.Path, session_id: str, read_at: float,
                 f"order by timestamp desc, id desc limit {NEEDS_WINDOW}",
                 (session_id, time.time() - NEEDS_DAYS * 86400)).fetchall()
     except sqlite3.Error:
-        return 0, []
+        return 0, durable_needs(home, session_id)
     closed = closed or set()
+    decisions = DecisionStore(home)
+    decisions.sync(home, session_id)
+    for ref in closed:
+        try:
+            decisions.close(session_id, ref, "dismissed", "Not needed")
+        except ValueError:
+            pass  # Unknown legacy row, already settled, or an older revision.
+    closed = closed | set(decisions.answers(session_id))
     cards, said = [], set()
     # Sends from a card's own button the app reported after it, by kind, not yet matched to their card.
     sent = {notice: 0 for notice in CARD_RESULTS}
@@ -4132,9 +4170,17 @@ def session_counts(home: pathlib.Path, session_id: str, read_at: float,
             # From the turn that just ended: nothing said by you since, at most its own reply after it,
             # and recent. An older card still waits in the inbox, but it isn't this reply's question.
             fresh = not said and replies_since <= 1 and now - float(stamp or 0) <= FRESH_CARD_SECONDS
-            settled = str(row_id) in closed or bool(answers & said) or settled_by_send \
+            managed = bool(stored_card(content).get("decision"))
+            settled = str(row_id) in closed or (not managed and (bool(answers & said) or settled_by_send)) \
                 or f"{home}:{row_id}" in settled_elsewhere()
             cards.append((str(row_id), card_identity(content), need, fresh, settled))
+            if settled:
+                try:
+                    record = decisions.get(session_id, str(row_id))
+                    if record["state"] == "open":
+                        decisions.close(session_id, str(row_id), "answered", "Answered")
+                except ValueError:
+                    pass
     # When a chat is compacted, Hermes writes its history again: a card's copy gets a new time while your
     # answer keeps its own, so the copy looks unanswered. A copy is as settled as the first one written.
     first = {}
@@ -4158,7 +4204,24 @@ def session_counts(home: pathlib.Path, session_id: str, read_at: float,
         need["card"] = row_id
         need["fresh"] = fresh
         needs.append(need)
-    return unread, needs
+    # The registry owns lifecycle and revision identity. Legacy waiting inference above is retained
+    # for old clients, but it can never revive a closed or replaced revision.
+    visible = []
+    for need in needs:
+        try:
+            record = decisions.get(session_id, need["card"])
+        except ValueError:
+            continue
+        if record["managed"]:
+            continue
+        if record["state"] == "open":
+            if record["updated"] < now - NEEDS_DAYS * 86400:
+                decisions.close(session_id, need["card"], "expired", "Expired")
+            else:
+                visible.append(need)
+    # New decisions are independent of transcript age and survive absent/compacted tool rows.
+    visible.extend(durable_needs(home, session_id, fresh=not said and replies_since <= 1))
+    return unread, visible
 
 
 NEEDS_WINDOW = 400
@@ -4214,6 +4277,11 @@ def recent_cards(since: float):
     """Every card in any bot's chats since `since`, newest first: (profile, session, message id, card, time).
     A card updated in place, or written again when a chat was compacted, comes once."""
     for profile, home in homes().items():
+        seen = set()
+        if (home / "hermit/decisions.sqlite3").exists():
+            for record in DecisionStore(home).managed_cards(since):
+                seen.add((record["session"], record["id"]))
+                yield profile, record["session"], record["token"], record["card"], record["created"]
         database = home / "state.db"
         if not database.exists():
             continue
@@ -4224,7 +4292,6 @@ def recent_cards(since: float):
                     "and timestamp>? order by timestamp desc limit 3000", (since,)).fetchall()
         except sqlite3.Error:
             continue
-        seen = set()
         for row_id, session_id, content, stamp in rows:
             try:
                 card = (json.loads(content or "{}") or {}).get("card") or {}
@@ -4236,6 +4303,12 @@ def recent_cards(since: float):
             if same in seen:
                 continue
             seen.add(same)
+            if card.get("decision"):
+                try:
+                    record = DecisionStore(home).get(session_id, str(card.get("id")))
+                    card, row_id, stamp = record["card"], record["token"], record["created"]
+                except ValueError:
+                    continue
             yield profile, session_id, str(row_id), card, float(stamp or 0)
 
 
@@ -6047,7 +6120,7 @@ def waiting_cards(profile: str, session_id: str, state: dict) -> set[str]:
     if not home:
         return set()
     key = inbox_key(profile, session_id)
-    closed = {k.rsplit(":", 1)[1] for k in state.get("closed", {}) if k.startswith(f"{key}:")}
+    closed = {k[len(key) + 1:] for k in state.get("closed", {}) if k.startswith(f"{key}:")}
     _unread, needs = session_counts(home, session_id, 0, closed)
     return {str(need.get("card")) for need in needs if need.get("card")}
 
@@ -6077,7 +6150,7 @@ def inbox_item(profile: str, session_id: str, state: dict) -> dict:
     key = inbox_key(profile, session_id)
     # A session seen for the first time starts read, or every old reply would count as new.
     read_at = state["read"].setdefault(key, time.time())
-    closed = {key.rsplit(":", 1)[1] for key in state.get("closed", {}) if key.startswith(f"{inbox_key(profile, session_id)}:")}
+    closed = {key[len(inbox_key(profile, session_id)) + 1:] for key in state.get("closed", {}) if key.startswith(f"{inbox_key(profile, session_id)}:")}
     unread, needs = session_counts(homes()[profile], session_id, read_at, closed)
     # Whether a card belongs to the latest reply only matters to notifications.
     needs = [{name: value for name, value in need.items() if name != "fresh"} for need in needs]
@@ -6132,6 +6205,15 @@ INBOX_CLOSED_KEPT = 1000
 def inbox_close(profile: str, session_id: str, card: str, how: str, label: str | None = None) -> None:
     """You answered or dismissed a card in the app, so it stops waiting everywhere. With what was chosen, the card
     shows it in its own chat too, answered from a project page or another device."""
+    home = homes().get(profile)
+    if home and ((home / "state.db").exists() or str(card).startswith("decision:")):
+        decisions = DecisionStore(home)
+        decisions.sync(home, session_id)
+        try:
+            decisions.close(session_id, card, how, label or ("Not needed" if how == "dismissed" else "Answered"))
+        except ValueError:
+            if str(card).startswith("decision:"):
+                raise
     with inbox_lock:
         state = load_inbox()
         key = f"{inbox_key(profile, session_id)}:{card}"
@@ -6154,6 +6236,11 @@ def card_answers(profile: str, session_id: str) -> dict:
     for key, how in (state.get("closed") or {}).items():
         if key.startswith(prefix) and how == "dismissed":
             found.setdefault(key[len(prefix):], "Not needed")
+    home = homes().get(profile)
+    if home and ((home / "state.db").exists() or (home / "hermit/decisions.sqlite3").exists()):
+        decisions = DecisionStore(home)
+        decisions.sync(home, session_id)
+        found.update(decisions.answers(session_id))
     return found
 
 
@@ -6200,6 +6287,28 @@ def mail_addresses(value) -> list[str]:
     return addresses
 
 
+
+def claim_native_decision(fields: dict, kind: str):
+    token = fields.get("decision")
+    if not token:
+        if ":decision:" in str(fields.get("id") or ""):
+            raise ValueError("Reopen the decision before acting on it")
+        return None
+    profile, session = fields.get("profile"), fields.get("session")
+    home = homes().get(profile)
+    if not home or not session or not str(token).startswith("decision:"):
+        raise ValueError("Unknown decision")
+    store = DecisionStore(home)
+    store.claim_native(session, token, kind)
+    return store, session, token
+
+
+def finish_native_decision(claim, success: bool, reason: str):
+    if claim:
+        store, session, token = claim
+        store.finish(session, token, success, reason)
+
+
 def send_mail(draft: dict) -> dict:
     """Sends exactly what's on the card. A card can only go out once, even if the phone retries or
     loses the reply, so anything other than a clear failure stays recorded as sent."""
@@ -6235,20 +6344,24 @@ def send_mail(draft: dict) -> dict:
             raise ValueError("This may already have gone out. Check Sent")
         if key in sent:
             return {"sent": True, "id": sent[key], "repeat": True}
+        claim = claim_native_decision(draft, "mail")
         write_json(MAIL_SENT, {**sent, key: "pending"})
     try:
         result = run_gog(arguments, stdin=body)
     except subprocess.TimeoutExpired:
+        finish_native_decision(claim, False, "Delivery uncertain: check Sent")
         raise ValueError("Gmail didn't answer. Check Sent before trying again") from None
     with mail_lock:
         sent = read_json(MAIL_SENT)
         if result.returncode != 0:
             sent.pop(key, None)
             write_json(MAIL_SENT, sent)
+            finish_native_decision(claim, False, "Mail send failed; check before creating a new request")
             print(f"mail send failed: exit {result.returncode}", flush=True)
             raise ValueError("Gmail didn't send that. Nothing went out")
         message = (re.search(r'"(?:messageId|id)"\s*:\s*"([^"]+)"', result.stdout or "") or [None, "sent"])[1]
         write_json(MAIL_SENT, {**sent, key: message})
+    finish_native_decision(claim, True, "Sent")
     return {"sent": True, "id": message}
 
 
@@ -6342,16 +6455,19 @@ def send_invite(draft: dict) -> dict:
             raise ValueError("This may already have gone out. Check your calendar")
         if key in sent:
             return {"sent": True, "repeat": True, **sent[key]}
+        claim = claim_native_decision(draft, "event")
         write_json(INVITES_SENT, {**sent, key: "pending"})
     try:
         result = run_gog(arguments)
     except subprocess.TimeoutExpired:
+        finish_native_decision(claim, False, "Invitation uncertain: check Calendar")
         raise ValueError("Google didn't answer. Check your calendar before trying again") from None
     with mail_lock:
         sent = read_json(INVITES_SENT)
         if result.returncode != 0:
             sent.pop(key, None)
             write_json(INVITES_SENT, sent)
+            finish_native_decision(claim, False, "Invitation failed; check before creating a new request")
             print(f"invite failed: exit {result.returncode}", flush=True)
             raise ValueError("Google didn't make that event. No one was invited")
         try:
@@ -6361,6 +6477,7 @@ def send_invite(draft: dict) -> dict:
         made = {"id": found_in(answer, "id") or "sent", "link": found_in(answer, "htmlLink"),
                 "meet": found_in(answer, "hangoutLink"), "guests": len(guests)}
         write_json(INVITES_SENT, {**sent, key: made})
+    finish_native_decision(claim, True, "Invited")
     return {"sent": True, **made}
 
 
@@ -9639,7 +9756,7 @@ def overview_waiting(profiles: list[str]) -> dict[str, list[str]]:
         profile, _, session_id = str(key).partition(":")
         if profile not in profiles or profile not in known or not session_id:
             continue
-        closed = {entry.rsplit(":", 1)[1] for entry in state.get("closed", {}) if entry.startswith(f"{key}:")}
+        closed = {entry[len(key) + 1:] for entry in state.get("closed", {}) if entry.startswith(f"{key}:")}
         _, needs = session_counts(known[profile], session_id, float(state["read"].get(key) or time.time()), closed)
         with lock:
             current = watchers.get(session_id)
@@ -10745,8 +10862,17 @@ def browser_fill(fields: dict) -> None:
         raise BrowserError("Nothing to enter")
     tab = site_tab(fields)
     field = str(fields.get("field") or "")[:200]
-    browser_view(tab["id"]).fill(text, field, fields.get("enter") is True, fields.get("secret") is True,
-                                 fields.get("role") == "username", str(fields.get("label") or ""))
+    try:
+        claim = claim_native_decision(fields, "browser")
+    except ValueError as error:
+        raise BrowserError(str(error)) from None
+    try:
+        browser_view(tab["id"]).fill(text, field, fields.get("enter") is True, fields.get("secret") is True,
+                                     fields.get("role") == "username", str(fields.get("label") or ""))
+    except Exception:
+        finish_native_decision(claim, False, "Check whether the browser entry was submitted")
+        raise
+    finish_native_decision(claim, True, "Entered")
 
 
 def browser_sign_in(fields: dict) -> None:
@@ -11644,7 +11770,7 @@ class Handler(BaseHTTPRequestHandler):
             if fields.get("profile") not in homes() or not fields.get("session"):
                 return self.json(404, {"error": "not found"})
             if path == "/inbox/close":
-                if not str(fields.get("card") or "").isdigit():
+                if not (str(fields.get("card") or "").isdigit() or str(fields.get("card") or "").startswith("decision:")):
                     return self.json(400, {"error": {"message": "Which card?"}})
                 label = " ".join(str(fields.get("label") or "").split())[:60] or None
                 inbox_close(fields["profile"], str(fields["session"]), str(fields["card"]),

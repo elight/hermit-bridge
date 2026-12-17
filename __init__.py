@@ -589,7 +589,7 @@ def find_card_call(history, title: str, label: str) -> tuple[dict, dict] | None:
     return None
 
 
-def run_card_call(user_message: str, history) -> str | None:
+def run_card_call(user_message: str, history, session_id=None) -> str | None:
     """What a tapped calling button did, as the turn's whole reply, or None when this isn't one."""
     # The app ends every message with its marker, which would otherwise sit past the call line's closing bracket.
     found = CARD_CALL.search((user_message or "").replace(APP_MARKER, ""))
@@ -603,7 +603,22 @@ def run_card_call(user_message: str, history) -> str | None:
     if _integrations().get("cardActions") is not True:
         return ("Nothing ran: card actions are off. They can be turned on in the Hermit app, in Settings → "
                 "Integrations → Card actions.")
-    match = find_card_call(history, title, label)
+    token = asked.get("decision")
+    if token:
+        try:
+            if not session_id:
+                raise ValueError("A session is required")
+            store = _decision_store()
+            store.sync(_bot_home(), session_id)
+            match = store.claim(session_id, str(token), label, kind="call")
+            if not match[1].get("call"):
+                raise ValueError("This button is not a connector action")
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            return "Nothing ran: " + str(exc)
+    else:
+        match = find_card_call(history, title, label)
+        if match and match[0].get("decision"):
+            return "Nothing ran: reopen this card in the app to use its current version."
     if not match:
         return f"Nothing ran: \"{label}\" isn't a button on a card in this chat."
     card, action = match
@@ -612,6 +627,8 @@ def run_card_call(user_message: str, history) -> str | None:
         from tools.registry import registry
         result = registry.dispatch(action["call"], arguments)
     except Exception as exc:  # Hermes itself couldn't be reached from here.
+        if token:
+            _decision_store().finish(session_id, str(token), False, "Outcome uncertain: " + type(exc).__name__)
         return f"\"{label}\" didn't run: {type(exc).__name__}."
     text = result if isinstance(result, str) else json.dumps(result)
     try:
@@ -619,6 +636,9 @@ def run_card_call(user_message: str, history) -> str | None:
     except ValueError:
         problem = None
     _emit(type="card_call", tool=action["call"], ok=not problem)
+    if token:
+        _decision_store().finish(session_id, str(token), not bool(problem),
+                                 str(problem) if problem else action.get("done") or label)
     if problem:
         return f"\"{label}\" didn't work: {str(problem)[:300]}"
     app = card.get("app") or "it"
@@ -1060,6 +1080,87 @@ def scheduled_run(session_id) -> bool:
     return bool(row) and row[0] == "cron"
 
 
+_DECISION_MODULE = None
+
+
+def _decision_store():
+    global _DECISION_MODULE
+    if _DECISION_MODULE is None:
+        import importlib.util
+        root = Path(__file__).resolve().parent
+        path = root / "bridge" / "hermit_decisions.py"
+        if not path.exists():
+            path = root.parent.parent / "bridge" / "hermit_decisions.py"
+        spec = importlib.util.spec_from_file_location("hermit_decisions", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _DECISION_MODULE = module
+    return _DECISION_MODULE.DecisionStore(_bot_home())
+
+
+DECISION_SCHEMA = {
+    "name": "hermit_decision",
+    "description": "Manage durable cards in this session, including after compaction. List open decisions before "
+                   "asking again. Get a card by its token. Clear a request that is no longer needed, or supersede "
+                   "it with another open decision. These operations never execute the proposed action. "
+                   "Update a card with hermes_card using its same id. Closed decisions cannot be reopened; "
+                   "use a new id for a genuinely new request.",
+    "parameters": {"type": "object", "properties": {
+        "action": {"type": "string", "enum": ["list", "get", "clear", "supersede"]},
+        "token": {"type": "string", "description": "Exact decision token returned by list/get/hermes_card."},
+        "replacement": {"type": "string", "description": "Token of a different open replacement."},
+        "reason": {"type": "string", "description": "Why the request no longer needs an answer."},
+        "state": {"type": "string", "enum": ["open", "all"]}
+    }, "required": ["action"]}
+}
+
+
+def handle_decision(args, session_id=None, **_kwargs):
+    try:
+        if not session_id:
+            raise ValueError("A session is required")
+        store = _decision_store()
+        store.sync(_bot_home(), session_id)
+        action = args.get("action")
+        if action == "list":
+            records = store.list(session_id, None if args.get("state") == "all" else "open")
+            return json.dumps({"decisions": [{k: r[k] for k in ("id", "token", "state", "reason", "replacement")}
+                                             | {"title": r["card"].get("title")} for r in records]})
+        token = str(args.get("token") or "")
+        if action == "get":
+            return json.dumps(store.get(session_id, token))
+        reason = _text(args.get("reason"))
+        if not token.startswith("decision:") or not reason:
+            raise ValueError("An exact decision token and reason are required")
+        if action == "clear":
+            store.close(session_id, token, "dismissed", reason)
+        elif action == "supersede":
+            replacement = str(args.get("replacement") or "")
+            if not replacement.startswith("decision:"):
+                raise ValueError("An exact replacement token is required")
+            store.supersede(session_id, token, replacement, reason)
+        else:
+            raise ValueError("Unknown decision action")
+        return json.dumps(store.get(session_id, token))
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        return json.dumps({"error": str(exc)})
+
+
+def decision_context(session_id):
+    # A compact inventory, not copies of every payload in every model turn. Full cards are fetched on demand.
+    if not session_id or not (_bot_home() / "hermit/decisions.sqlite3").exists():
+        return ""
+    store = _decision_store()
+    records = [r for r in store.list(session_id) if r["state"] in ("open", "working", "uncertain")]
+    if not records:
+        return ""
+    short = [{"token": r["token"], "state": r["state"], "title": str(r["card"].get("title", ""))[:100]} for r in records[:12]]
+    return "\nOutstanding decisions (persist through compaction): " + json.dumps(short) + (
+        " Use hermit_decision to retrieve details or list the rest; update the same id instead of asking twice. "
+        "Do not treat a card as answered merely because it disappeared from conversation history. "
+        "For working or uncertain outcomes, check what happened before proposing any retry.")
+
+
 def handle(args, session_id=None, **_kwargs):
     try:
         if isinstance(args, dict) and _text(args.get("kind")):
@@ -1069,10 +1170,12 @@ def handle(args, session_id=None, **_kwargs):
         card = build_card(args)
         if scheduled_run(session_id):
             return json.dumps({"card": card, "shown": False, "note": SCHEDULED_NOTE})
+        if session_id:
+            card = _decision_store().publish(session_id, card)
         return json.dumps({"card": card, "shown": True,
                            "note": "The user can see this card. Don't repeat what's on it. Reply in one short "
                                    "sentence at most, or only with what isn't on the card."})
-    except ValueError as exc:
+    except (ValueError, OSError, sqlite3.Error) as exc:
         return json.dumps({"error": str(exc)})
 
 
@@ -1613,8 +1716,28 @@ def solo_results(user_message: str) -> str | None:
 
 def on_pre_llm_call(user_message=None, session_id=None, conversation_history=None, **_kwargs):
     # A tapped card button that runs a connector tool: done here, in this bot's own turn, with no model call.
-    if isinstance(user_message, str) and (outcome := run_card_call(user_message, conversation_history)) is not None:
+    if isinstance(user_message, str) and (outcome := run_card_call(user_message, conversation_history, session_id)) is not None:
         return {"action": "block", "message": outcome}
+    if isinstance(user_message, str) and "\n[Card decision:" in user_message:
+        try:
+            line = next(line for line in user_message.splitlines() if line.startswith("[Card decision:"))
+            raw = line.replace(APP_MARKER, "")
+            answer = json.loads(raw[len("[Card decision:"):].strip()[:-1])
+            if not session_id:
+                raise ValueError("A session is required")
+            store = _decision_store()
+            store.sync(_bot_home(), session_id)
+            card, action = store.claim(session_id, answer["token"], answer["label"], answered=True, kind="message")
+            if not action.get("message"):
+                store.finish(session_id, answer["token"], False, "Not a message action")
+                raise ValueError("This button requires its own action handler")
+            store.finish(session_id, answer["token"], True, answer["label"])
+            return {"context": PHONE_GUIDE + "\nThe user answered this durable card, which may be absent after compaction: "
+                    + json.dumps(card) + "\nChosen action: " + json.dumps(action)
+                    + " Act only on this choice. Clearing or superseding a card never authorizes its action."
+                    + decision_context(session_id)}
+        except (ValueError, KeyError, OSError, sqlite3.Error) as exc:
+            return {"action": "block", "message": "That decision could not be accepted: " + str(exc)}
     # The bridge's note of what tapped solo buttons did: kept in the chat as it is, with no model call.
     if isinstance(user_message, str) and (summary := solo_results(user_message)) is not None:
         return {"action": "block", "message": summary}
@@ -1627,13 +1750,15 @@ def on_pre_llm_call(user_message=None, session_id=None, conversation_history=Non
         on_call = user_message.rstrip(" \n").endswith(APP_MARKER * 2)
         return {"context": PHONE_GUIDE + ("" if _integrations().get("infoCards") is False else CARD_GUIDE)
                 + (BROWSER_GUIDE if on_bot_browser() else "") + kinds_guide()
-                + (VOICE_GUIDE if on_call else "")}
+                + (VOICE_GUIDE if on_call else "") + decision_context(session_id)}
     if routine_name(user_message):
         # A routine's output: shown as a card unless that's switched off, and its pictures passed on.
         guides = ([] if _integrations().get("infoCards") is False else [ROUTINE_GUIDE]) \
             + ([MEDIA_GUIDE] if MEDIA_LINE.search(user_message) else [])
-        return {"context": " ".join(guides)} if guides else None
-    return None
+        context = " ".join(guides) + decision_context(session_id)
+        return {"context": context} if context else None
+    context = decision_context(session_id)
+    return {"context": context} if context else None
 
 
 def _setup_arguments(parser):
@@ -2163,7 +2288,7 @@ def _browser_help_card(site: str, needs: dict, why: str | None) -> dict:
     return {**card, "title": f"Have a look at {host}", "browser": {"site": site, "takeover": True}}
 
 
-def handle_browser_help(args, **_kwargs):
+def handle_browser_help(args, session_id=None, **_kwargs):
     if not on_bot_browser():
         return json.dumps({"error": "You aren't on the user's bot browser (or it's switched off in the Hermit app), so "
                                     "a card can't reach your page. Tell the user plainly what the page needs and that "
@@ -2174,6 +2299,8 @@ def handle_browser_help(args, **_kwargs):
             raise ValueError("url must be the page's https address")
         site, needs = _page_needs(url)
         card = build_card(browser_help_card(site, needs, _short((args or {}).get("why"), 120)))
+        if session_id:
+            card = _decision_store().publish(session_id, card)
         return json.dumps({"card": card, "shown": True, "note": (
             "The user can see this card. Stop here and wait for them: don't type into the page meanwhile. "
             "You'll get 'Entered it in the browser' or 'Done in the browser'; then look at the page again.")})
@@ -2193,6 +2320,8 @@ def register(ctx):
     ctx.register_tool(name=TOOL_NAME, toolset=TOOLSET, schema=SCHEMA, handler=handle,
                       description=SCHEMA["description"], emoji="🃏")
     # In the same toolset as cards, so a bot that has cards has these without another switch.
+    ctx.register_tool(name="hermit_decision", toolset=TOOLSET, schema=DECISION_SCHEMA, handler=handle_decision,
+                      description=DECISION_SCHEMA["description"], emoji="🃏")
     ctx.register_tool(name=STATUS_TOOL, toolset=TOOLSET, schema=STATUS_SCHEMA, handler=handle_status,
                       description=STATUS_SCHEMA["description"], emoji="📌")
     ctx.register_tool(name=CONTACTS_TOOL, toolset=TOOLSET, schema=CONTACTS_SCHEMA, handler=handle_contacts,
